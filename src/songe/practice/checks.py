@@ -309,7 +309,14 @@ async def changes(row, signal, reader, *, agent=False):
     limit = AGENT_SHOWN if agent else 1500  # a whole file written, not its first lines
     # Keep the source and current question together. A clipped first user
     # turn loses middle source facts and leaves agent tool results out.
-    request = json.dumps(context or row["messages"], ensure_ascii=False)
+    shown_context = context or row["messages"]
+    if agent:
+        # An agent's system prompt is its harness's (opencode's or Claude
+        # Code's runs 10-30k characters on its own), not evidence about the
+        # request: left in, it alone would put most real agent scenes over
+        # the limit below.
+        shown_context = [m for m in shown_context if m.get("role") != "system"]
+    request = json.dumps(shown_context, ensure_ascii=False)
     if len(request) > 24000:
         return False, why | {"changes": "context too long to judge"}, taught
     picks = []
