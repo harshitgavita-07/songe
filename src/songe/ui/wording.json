@@ -307,6 +307,7 @@
     "outcome": "tool feedback"
   },
   "dream_stopped": {
+    "nothing_new": "Nothing new to learn tonight",
     "practice": "Deep Dream stopped in practice · the model kept failing to answer",
     "reading": "Deep Dream stopped while reading · {detail}",
     "training": "Deep Dream stopped before training · {detail}",

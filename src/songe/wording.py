@@ -4,6 +4,8 @@ import math
 import re
 from datetime import datetime
 
+NOTHING_NEW_TONIGHT = "Nothing new to learn tonight"
+
 TRAINING_SETTINGS = "Training settings"
 IGNORED_MODEL_SETTINGS = "Ignored per-model settings"
 # Measuring ran out of room on the graphics card (live #135: vLLM held most of
