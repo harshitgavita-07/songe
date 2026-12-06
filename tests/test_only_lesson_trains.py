@@ -40,3 +40,32 @@ def test_a_lesson_is_not_released_when_another_trains(store):
     scene(store, out, 1)
     assert store.get(pool.RELEASED) is None
     assert [s["signal_id"] for s in pool.practice_steps(store)] == [trains]
+
+
+def test_an_imported_only_lesson_trains_on_the_new_model(store):
+    from songe import inherit
+    from tests.test_inherit import NEW, OLD
+    from tests.test_quick import add_signal
+
+    old, new = store.scoped(OLD), store.scoped(NEW)
+    only, _ = lesson(0, True)
+    add_signal(old, only, "Indent Python with four spaces, never tabs.", exchanges={"1": 1}, session="s1")
+    for n in range(1, 4):
+        scene(old, only, n)
+    assert len(pool.practice_steps(old)) == 3
+    assert inherit.import_lessons(new)["lessons"] == 1
+    assert len(pool.practice_steps(new)) == 3 and new.get(pool.RELEASED) == [only]
+
+
+def test_a_released_lesson_keeps_scenes_out_for_its_note_and_never_trains_them(store):
+    from songe import quick
+
+    only, _ = lesson(0, True)
+    for n in range(1, 7):
+        scene(store, only, n)
+    store.set(quick.KEY, {"version": 1, "updated_at": None, "removed": [], "lessons": [
+        {"id": "l1", "text": "Use uv.", "signals": [only]}]})
+    assert pool.ensure_note_heldout(store) == 3
+    held = {s["id"] for s in pool.practice_steps(store, split="held_out")}
+    train = {s["id"] for s in pool.practice_steps(store)}
+    assert len(held) == 3 and len(train) == 3 and not held & train
