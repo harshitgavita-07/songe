@@ -47,7 +47,6 @@ class MLX:
         if on_snapshot:
             on_snapshot(parked)
         await self.close()
-        self.process, self.watchdog = None, None
         return parked
 
     async def restore(self, parked, managed):
@@ -68,7 +67,7 @@ class MLX:
         self.url = self.config.upstream_url
         platform = current()
         baseline = await asyncio.to_thread(
-            admit, platform, weight_bytes(self.config.model)
+            admit, platform, weight_bytes(model or self.config.model)
         )
         self.stopping = False
         self.finished = threading.Event()
@@ -136,14 +135,27 @@ class MLX:
         if self.version == version and self.process and self.process.returncode is None:
             return
 
-        await asyncio.to_thread(admit, current(), weight_bytes(version["artifact"]))
         # mlx-lm caches model/adapter pairs. Release our previous cache before
         # warming another binding, rather than retaining whole model copies.
-        if self.version and self.version != version:
+        # A child that already exited is released too, so it is started again.
+        if (self.version and self.version != version) or (
+            self.process and self.process.returncode is not None
+        ):
             await self.close()
-            self.process, self.watchdog = None, None
-        if self.process is None:
-            await self.start(version["artifact"])
+        try:
+            await asyncio.to_thread(
+                admit, current(), weight_bytes(version["artifact"])
+            )
+            if self.process is None:
+                await self.start(version["artifact"])
+            await self.warm(version)
+        except BaseException:
+            # Whatever failed, nothing owned is left half-loaded: the next
+            # load (e.g. restoring the previous version) starts from scratch.
+            await self.close()
+            raise
+
+    async def warm(self, version):
         from .supervisor import owns_endpoint
 
         deadline = time.monotonic() + load_seconds(self.config)
@@ -152,7 +164,6 @@ class MLX:
         async with httpx.AsyncClient(trust_env=False, timeout=120) as client:
             while time.monotonic() < deadline:
                 if self.process.returncode is not None:
-                    await self.close()
                     raise RuntimeError(
                         "MLX child exited before readiness; serving pointer was preserved"
                     )
@@ -180,7 +191,6 @@ class MLX:
                     return
                 except httpx.ConnectError:
                     await asyncio.sleep(0.5)
-            await self.close()
             raise RuntimeError("MLX server did not become ready")
 
     def request_model(self, version):
@@ -196,7 +206,6 @@ class MLX:
             return
         if self.version and self.version["identifier"] == version["identifier"]:
             await self.close()
-            self.process, self.watchdog, self.version = None, None, None
 
     async def close(self):
         from ..memory import kill, terminate
@@ -217,3 +226,6 @@ class MLX:
         if self.guard_task:
             await self.guard_task
             self.guard_task = None
+        # Nothing owned is running now; keeping the handles would make a later
+        # load believe a child is still up and skip starting one.
+        self.process, self.watchdog, self.version = None, None, None

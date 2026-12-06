@@ -1,6 +1,6 @@
 # Songe — design
 
-A local model that sleeps. You use it during the day through your usual agent. When the machine is idle and on power, it re-reads what happened, learns from the consequences of its own actions, and wakes up as a slightly better model under the same name. Nothing leaves the machine.
+A local model that sleeps. You use it during the day through your usual agent. When the machine is idle and on power, it re-reads what happened, learns from the consequences of its own actions, and wakes up as a slightly better model under the same name. Nothing leaves the machine unless the user turns on the optional Frontier distillation (a cloud model, §9).
 
 This document is the build spec. Where it says **verify**, the builder must confirm the fact against installed source code or a real run before relying on it and record the result in its tests or notes.
 
@@ -10,7 +10,7 @@ This document is the build spec. Where it says **verify**, the builder must conf
 
 1. **Learning needs a signal that the model did not already have.** A model cannot learn from its own output alone; that only re-confirms what it believes. The only new information a local model receives is *what happened after it acted*: the tool result, the error, the test output, the user's next message. Call this **hindsight**. Every design choice below follows from treating hindsight as the training signal.
 
-2. **The same model is a better teacher when it can see the hindsight.** Given the context *and* what happened next, a model can usually tell what it should have done. Given only the context, it cannot. The gap between those two distributions is exactly what the model failed to anticipate. Learning = closing that gap, so that tomorrow the model anticipates what today it only saw in hindsight. No external teacher, no reward model, no cloud.
+2. **The same model is a better teacher when it can see the hindsight.** Given the context *and* what happened next, a model can usually tell what it should have done. Given only the context, it cannot. The gap between those two distributions is exactly what the model failed to anticipate. Learning = closing that gap, so that tomorrow the model anticipates what today it only saw in hindsight. No external teacher, no reward model, no cloud by default (the optional Frontier distillation, §9, adds a cloud model that writes reference answers and judges the check).
 
 3. **Never act at night.** Re-running the user's tools in their repo while they sleep is unsafe and has side effects. Consequences are only ever read from the log; nothing is executed. Verification comes from what already happened.
 
@@ -41,7 +41,7 @@ With Songe: `agent → songe (localhost:7613/v1) → LM Studio → model "songe/
 **Upstreams** (interface `Upstream`):
 - `lmstudio` (primary). Load a version with `lms load <path> --identifier <id> -y`, unload with `lms unload <id>`. LM Studio cannot load LoRA adapters (verified 2026-11 via mlx-engine issue #51), so each accepted version is a fused model folder written into LM Studio's models directory (`downloadsFolder` in `~/.lmstudio/settings.json`) under a `songe/` publisher folder. **Verify** `lms load` accepts that folder or its model key, and the exact CLI behaviour, on this machine.
 - `mlx` (fallback when LM Studio is absent). Songe runs `mlx_lm.server` itself and passes the adapter path per request (supported in mlx-lm ≥ 0.32: request field `adapters`; reload is keyed on (model, adapter); always send an explicit model path; use a new directory per version). No fusing needed. Supervise the child process (restart on death).
-- Ollama: not supported in v1 (Ollama removed adapter support in Sept 2026; fused-safetensors import is untested). Document as future work.
+- `ollama`: supported. Ollama does not load LoRA adapters, so each accepted version is merged and imported as a GGUF through Ollama's local HTTP API (`/api/blobs`, `/api/create`); see `upstream/ollama.py`.
 
 **Agents.** `songe init` writes a provider entry for each detected agent, after showing the diff and asking once (`--yes` to skip). It backs up the original file and `songe uninstall` restores it.
 - opencode: `~/.config/opencode/opencode.json`, provider `songe` using `@ai-sdk/openai-compatible`, `options.baseURL = http://127.0.0.1:7613/v1`, one model entry. Offer to make it the default `model`. **Verify** the schema from opencode docs/source.
@@ -79,11 +79,11 @@ Generating new practice tasks from lessons is not built; it waits until the basi
 - **Retention.** A share of steps are general prompts with the original base as teacher and no hindsight. Thinking Machines restored IF-eval from 79% to 83% by distilling from the earlier model on unrelated prompts, and found LoRA still forgets.
 - **Data and schedule.** Train every cleaned new step once per cycle plus the configured replay share of earlier ones, each with a fresh sample; no selection by surprise (the sources train on all data; scoring doubles the cost). The sources make several passes (SDFT 1–4 epochs); replay across cycles plays that role. LoRA rank 64, alpha 128, learning rate 5e-6, AdamW (OPSD), gradient-norm clip 1 (SDFT). Effective batch stays 4 (ours): OPSD used 32 over 30k examples for 100 updates; with dozens of new steps per cycle, 32 would mean about one update per cycle. Within an update the samples are averaged as they are, each already a mean over its own answer, and the practice scenes of one lesson share that lesson's weight (ours): a long answer or a lesson with more kept scenes does not count more. Each cycle continues the current adapter.
 
-### 3.5 Gate (all on the held-out split, evaluated on the **fused** artifact that will actually be served)
-1. **Learned:** mean token forward KL to the hindsight-teacher on held-out steps (exact contexts) decreases vs the current version, by more than a bootstrap noise margin. This measures the training objective, not the task; the tool-call and repetition checks below are the task-side guard.
-2. **Not broken:** KL to the base on the general prompt set stays below a threshold; tool-call validity rate on held-out tool steps (parseable calls with known tool names) does not drop; repetition and empty-output rates do not rise.
-3. **Enough data:** no training unless the pool and held-out set reach minimum sizes (otherwise the gate is meaningless). Report "waiting for experience" instead.
-If the fused 4-bit artifact loses most of the adapter's gain, re-fuse at higher precision (dequantize → 8-bit) when memory allows, and re-check. **Verify** `mlx_lm.fuse` behaviour on quantized bases.
+### 3.5 Gate (the check; details in [docs/CHECK.md](docs/CHECK.md))
+1. **Better:** at held-out moments of the user's own conversations (filled up to `min_heldout` with held-out practice), the version in use and the candidate each answer as the user would be served, and the original base, with no adapter, judges each answer on its own: does it do what the user's feedback (or the lesson) asks, yes or no. The candidate is used only if it wins more moments than it loses; ties count for neither. The KL to the hindsight-teacher is kept as a diagnostic, and decides only when the moments cannot be judged.
+2. **Not broken:** mean KL to the original base stays below `general_drift_limit`, on confirmed successes once there are enough, else on bundled general prompts; tool-call validity on held-out tool steps does not drop and empty answers do not rise (paired bootstrap over conversations); looping answers do not rise beyond the allowed count.
+3. **Enough data:** under `learning = "dreams"` a Deep Dream starts and trains with one test moment; with fewer than `min_heldout` measured moments the check refuses the candidate ("Waiting for held-out experience").
+Where the server is given a merged copy, the merged model is measured again before it is used.
 
 ### 3.6 Diagnostic: does hindsight help this model at all?
 Small models may not use hindsight well: SDFT found a 3B model's in-context learning too weak to beat SFT, with gains growing with scale. Track `teacher_gain` = how often the hindsight-teacher assigns higher probability than the plain base to what eventually worked (e.g. the later successful tool call). Surface it in the record. If it is near zero for a model, say so plainly instead of pretending to learn.
@@ -100,26 +100,26 @@ Small models may not use hindsight well: SDFT found a 3B model's in-context lear
 
 ---
 
-## 5. When it sleeps (macOS)
+## 5. When it sleeps
 
 - Conditions, all required: a learned idle gap without proxy traffic, sufficient live memory, battery and thermal permission, and new learnable experience. The bootstrap idle gap is configurable and personal traffic history replaces it. Work has no daily time cap.
-- While running, hold `caffeinate -i -w <pid>` so idle sleep does not interrupt (lid-closed MacBooks without an external display still sleep; that is accepted, the run resumes at the next idle window).
+- While running, keep the machine from idle sleep (`caffeinate -i -w <pid>` on macOS, `systemd-inhibit` on Linux, `SetThreadExecutionState` on Windows). Lid-closed laptops without an external display still sleep; that is accepted, and the run resumes at the next idle window.
 - **Yield instantly**: if the user becomes active, battery becomes constrained, or a proxy request arrives, the training child process checkpoints and exits within seconds; the proxy is never slowed by training. Resume in the next safe idle slice from the committed sample cursor.
-- One long-running process `songe serve` (proxy + small web UI + scheduler loop) installed as a per-user launchd agent with KeepAlive. Training runs in a separate child process.
+- One long-running process `songe serve` (proxy + small web UI + scheduler loop) installed as a per-user service (launchd agent on macOS, systemd user unit on Linux, Task Scheduler task on Windows). Training runs in a separate child process.
 
 ---
 
 ## 6. Interface
 
 CLI (only these):
-- `songe init` — detect upstream and models, pick model (default: the one the agent already uses), calibrate, configure agents, install the launchd agent. Idempotent.
+- `songe init` — detect upstream and models, pick model (default: the one the agent already uses), calibrate, configure agents, install the background service. Idempotent.
 - `songe` — one status block: model, version (cycle n), last result in one line, data-based scoring/training counts and estimated remaining work, or why it is waiting.
 - `songe open` — open the progress view in the browser.
 - `songe undo` — serve the previous version.
 - `songe pause` / `songe resume`.
 - `songe sleep` — learn now (still yields to the user); `--dry-run` shows what would be learned.
 - `songe forget` — delete the experience log (asks).
-- `songe uninstall` — restore agent configs, remove launchd agent, leave models unless `--purge`.
+- `songe uninstall` — restore agent configs, remove the background service, leave models unless `--purge`.
 
 No notifications. Plain, factual wording. English UI strings for v1.
 
@@ -142,4 +142,4 @@ Production bar:
 - README: what it is, install, what it changes on your machine, how to remove it.
 
 ## 9. Non-goals
-Cloud anything (accounts, telemetry, cloud training); running the user's tools or touching their files (practice runs only in an isolated sandbox); multi-device sync; a chat UI. Ollama, Linux and CUDA, once non-goals for v1, are supported; reinforcement learning is planned (see ROADMAP.md).
+Accounts, telemetry, training in the cloud (Frontier distillation, `songe distill on`, off by default, is the only thing that may send anything off the machine: redacted practice and check text, within a nightly budget, to a cloud model that writes reference answers and judges the check; with Codex as that model, Codex can also read files unredacted, which the user accepts separately; training stays local); running the user's tools or touching their files (practice runs only in an isolated sandbox); multi-device sync; a chat UI. Ollama, Linux and CUDA, once non-goals for v1, are supported; reinforcement learning is planned (see ROADMAP.md).

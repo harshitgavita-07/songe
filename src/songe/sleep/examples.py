@@ -95,7 +95,8 @@ def practice_moments(store, steps, split):
     rows = {r["id"]: r for r in practice(store, kept=True)}
     out = []
     for s in steps:
-        row = rows.get(s["id"].removeprefix("practice:"))
+        # A walked scene's sample is "practice:<scene>#s<n>" (practice.pool.final_id).
+        row = rows.get(re.sub(r"#s\d+$", "", s["id"].removeprefix("practice:")))
         if not row:
             continue
         scene = row.get("scene") or {}

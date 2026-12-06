@@ -206,6 +206,38 @@ def test_learned_boundary_stops_before_exhaustion(monkeypatch):
     ) == ["kill"]
 
 
+def test_a_boundary_the_history_dropped_does_not_stop_a_measurement(monkeypatch):
+    """Live (#333, Qwen3.8-27B-FP8, 188 GB RAM, 27 GB of the card free): a
+    PSI spike while the model loaded was learned as critical pressure at
+    178.4 GB free. Normal samples dropped it before the next measurement,
+    but the guard kept the 179 GB margin read before the start and stopped
+    it: memory_margin at 177.6 GB free, pressure normal, 4.5 GB used."""
+    GB = 10**9
+    total = 188 * GB
+    history = PressureHistory()
+    history.observe(Memory(total, int(179.0 * GB), "normal", psi=0.0))
+    history.observe(Memory(total, int(178.4 * GB), "critical", psi=12.84))
+    before = Memory(total, int(181.5 * GB), "normal", psi=0.0)
+    read_at_start = history.margin_for(before)
+    assert read_at_start > 177.6 * GB
+    for _ in range(5):  # the scheduler's sample and the baseline's four
+        history.observe(before)
+    assert history.margin_for(before) == int(total * 0.10)
+    loaded = replace(before, available=int(177.6 * GB))
+    run = dict(baseline=before, rss=[int(4.5 * GB)])
+    assert run_guard(monkeypatch, [loaded], margin=read_at_start, **run) == ["kill"]
+    assert (
+        run_guard(
+            monkeypatch,
+            [loaded],
+            margin=history.margin_for,
+            on_sample=history.observe,
+            **run,
+        )
+        == []
+    )
+
+
 def test_warn_critical_boundary_direction_and_expiry(monkeypatch):
     # Isolates the boundary logic from the fixed 10% RAM reserve.
     monkeypatch.setattr("songe.sleep.sizing.RAM_RESERVE_FRACTION", 0)

@@ -17,6 +17,7 @@ A dream ends where the agent must act next; the last message is the user's
 request or a tool result.
 """
 
+import copy
 import fnmatch
 import json
 import re
@@ -244,7 +245,10 @@ def translate(step, names, ws):
 
 
 def coerce(value, spec):
-    """A value written as text, typed as the tool schema says."""
+    """A value written as text, typed as the tool schema says; a value that
+    already has a type (the teacher's own call) is kept as it is."""
+    if not isinstance(value, str):
+        return value
     kind = (spec or {}).get("type")
     if kind == "integer":
         return int(value)
@@ -261,6 +265,59 @@ def build(dream, frame):
     """(messages, problems, files): the dream as chat messages, what is wrong
     with it, and the files as they end up. The dream ends on its moment: the
     tool result or user message right before the choice the lesson is about."""
+    messages, problems, files, _ = build_path(dream, frame)
+    return messages, problems, files
+
+
+def build_path(dream, frame):
+    """build, and what the agent sees before each right step after the
+    first: the earlier right steps done with their outputs (a file tool's
+    computed from the files, a shell's as the dream wrote it). The first
+    right step is taken where the dream's messages end; the last one is the
+    step the lesson is about, the scene's one training sample, so it is
+    practised even when doing it right takes a step or two first (the steps
+    before it are context, never trained: see practice.pool.practice_steps).
+    Nothing is run. (messages, problems, files, contexts)."""
+    messages, problems, ws = _build(dream, frame)
+    tools = frame["tools"]
+    names = tool_names(tools)
+    steps = [s for s in dream.get("right_steps") or [] if isinstance(s, dict)]
+    contexts, walked = [], copy.deepcopy(messages)
+    for n, step in enumerate(steps[:-1], 1):
+        if str(step.get("tool") or "").strip().lower() in ("", "none", "null"):
+            # A reply before the last step: the user has to answer it, and
+            # the dream says nothing of what they answer.
+            problems.append(f"right step {n}: a reply before the last step")
+            break
+        add_step(walked, problems, ws, tools, names, step, f"right step {n}")
+        contexts.append(copy.deepcopy(walked))
+    return messages, problems, ws.files, contexts
+
+
+def walked(contexts):
+    """What a row keeps of the contexts before its later steps: how many
+    there are, and the last one (the context at the step its lesson is
+    about), the only ones read (practice.pool, checks, sfd)."""
+    return {"later": len(contexts)} | ({"step_context": contexts[-1]} if contexts else {})
+
+
+def later_steps(row):
+    """How many steps a row's scene takes before the one its lesson is about."""
+    return row["later"] if "later" in row else len(row.get("path") or [])  # path: rows before walked()
+
+
+def at_step(row):
+    """The context at the step a row's lesson is about."""
+    return row.get("step_context") or (row.get("path") or [None])[-1] or row["messages"]
+
+
+def build_scene(dream, frame):
+    """(messages, problems, workspace): the dream up to its moment, with the
+    workspace as it stands there (practice/walk goes on from it)."""
+    return _build(dream, frame)
+
+
+def _build(dream, frame):
     tools, problems = frame["tools"], []
     names = tool_names(tools)
     ws = Workspace(frame["workdir"], dream.get("files") or [])
@@ -281,7 +338,7 @@ def build(dream, frame):
         else:
             # A failing call is allowed here: an error can be the moment.
             add_step(messages, problems, ws, tools, names, moment.get("step") or {}, "moment", may_fail=True)
-    return messages, problems, ws.files
+    return messages, problems, ws
 
 
 def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
@@ -302,6 +359,21 @@ def add_step(messages, problems, ws, tools, names, step, label, may_fail=False):
     given = step.get("args") or {}
     if isinstance(given, list):  # name/value pairs
         given = {a.get("name"): a.get("value") for a in given}
+    given = dict(given)
+    raw = given.pop("json", None)
+    if raw not in (None, ""):
+        # Any other tool's arguments, as one JSON object (a mail agent's
+        # archive(id, folder)): taken as the tool's schema types them.
+        try:
+            extra = json.loads(raw) if isinstance(raw, str) else raw
+        except ValueError:
+            extra = None
+        if not isinstance(extra, dict):
+            problems.append(f"{label}: {name}.json is not a JSON object")
+            extra = {}
+        for key, value in extra.items():
+            if key in props:
+                args[key] = value
     for key, value in given.items():
         if value in (None, ""):
             continue

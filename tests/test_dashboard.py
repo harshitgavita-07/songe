@@ -602,6 +602,37 @@ async def test_training_progress_only_changes_status_section(config, store):
         assert "step 2/10" in delta["sections"]["status"]["activity"]["now"]
 
 
+async def test_a_deep_dreams_check_shows_how_far_it_is(config, store):
+    """#337: a check ran over an hour on a big model and the Now line said
+    only "Evaluating"; it says how many moments it has measured."""
+    from songe.wording import model_summary, status_lines
+
+    learner(config, store)
+    scoped = store.scoped(config.base_identifier)
+
+    def checking(done):
+        return {"data_progress": {"phase": "check", "completed": done, "total": 24,
+                                  "unit": "measured", "eta_seconds": None}}
+
+    night = scoped.night(None, phase="check", record=checking(7))
+    worker = scheduler(config, process=object())
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=create_app(config, store, scheduler=worker)),
+        base_url="http://localhost",
+    ) as client:
+        first = (await client.get("/api/state", params={"revisions": "{}"})).json()["sections"]["status"]
+        assert first["activity"]["now"] == "checking the new version · 7 of 24 moments"
+        assert first["lines"]["now"] == "Checking the new version · 7 of 24 moments"
+        assert first["training"]["data_progress"]["completed"] == 7
+        scoped.night(night, record=checking(8))
+        later = (await client.get("/api/state", params={"revisions": "{}"})).json()["sections"]["status"]
+        assert later["lines"]["now"] == "Checking the new version · 8 of 24 moments"
+    # `songe status` prints the same Now line, and the model's row the count.
+    assert dict(status_lines(later))["now"] == "Checking the new version · 8 of 24 moments"
+    row = {"id": later["activity"]["model"], "learning_level": "all"}
+    assert model_summary(row, {}, later) == ("Evaluation", "8 of 24 moments")
+
+
 def test_ready_version_waits_for_swap_and_gate_hides_old_training_progress(
     config, store
 ):
@@ -815,7 +846,7 @@ def test_the_page_takes_its_words_from_wording_json():
     "+ 3 more · learning off" on models that were unsupported, not off)."""
     script = (PAGE / "next.js").read_text(encoding="utf-8")
     # Before wording.json loads, and the key names a browser gives.
-    allowed = {"Songe not answering", "Run songe serve", "Escape"}
+    allowed = {"Songe not answering", "Run songe serve", "Escape", "Enter"}
     english = [s for s in js_strings(script) if reads_as_english(s) and s not in allowed]
     assert english == []
 
@@ -879,3 +910,72 @@ def test_the_dreams_practice_wait_says_how_many_test_moments_a_deep_dream_needs(
     monkeypatch.setattr(pool, "practice_steps", lambda scoped, split="train": [object()] * 6)
     monkeypatch.setattr(pool, "heldout_units", lambda scoped: 0)
     assert practice_wait(config, store, [{"id": "m"}]) == "collecting test moments · 0 of 1 needed to check updates"
+
+
+def test_the_page_offers_all_three_ways_back():
+    """Deleting the recordings was only `songe forget`: the page had undo
+    for a version, a Quick Dream and a preference, but not this one."""
+    script = (PAGE / "next.js").read_text(encoding="utf-8")
+    words = json.loads((PAGE / "wording.json").read_text(encoding="utf-8"))
+    for call in ("control('undo'", "control('remove_lesson'", "control('undo_quick'",
+                 "control('forget', {confirm: true})"):
+        assert call in script
+    assert 'id="forget"' in (PAGE / "next.html").read_text(encoding="utf-8")
+    # Each says what it keeps.
+    assert "Learned versions stay" in words["forget_confirm"]
+    assert "newer versions are kept" in words["restore_confirm"]
+
+
+@pytest.mark.parametrize("train,held,said", [
+    (0, 0, "a Deep Dream needs 1 practice scene · 0 kept so far"),
+    (0, 1, "a Deep Dream needs 1 practice scene to train · 1 kept so far, held out for the check"),
+    (0, 2, "a Deep Dream needs 1 practice scene to train · 2 kept so far, both held out for the check"),
+    (0, 3, "a Deep Dream needs 1 practice scene to train · 3 kept so far, all held out for the check"),
+])
+def test_the_practice_wait_counts_scenes_kept_for_the_check(config, store, monkeypatch, train, held, said):
+    """Live (Qwen3-1.7B): 2 scenes kept, both of a held-out lesson, and the
+    status said "0 kept so far"."""
+    from songe.practice import pool
+    from songe.status import practice_wait
+
+    config.learning = "dreams"
+    kept = {"train": [object()] * train, "held_out": [object()] * held}
+    monkeypatch.setattr(pool, "practice_steps", lambda scoped, split="train": kept[split])
+    assert practice_wait(config, store, [{"id": "m"}]) == said
+
+
+def test_the_practice_wait_counts_real_held_out_scenes(config, store):
+    """The same, through the practice table: a kept scene of a lesson held out
+    by its signal id is counted, as held out."""
+    from songe.practice import pool
+    from songe.status import practice_wait
+
+    config.learning = "dreams"
+    scoped = store.scoped("m")
+    signal = next(f"sig{i}" for i in range(100) if pool.held_out(f"sig{i}"))
+    with scoped.connect() as db:
+        db.execute(
+            "INSERT INTO practice(id, model_id, signal_id, kept, created, payload) VALUES ('s1', 'm', ?, 1, 0, ?)",
+            (signal, json.dumps({"id": "s1", "signal_id": signal, "teacher_note": "n", "messages": [{"role": "user", "content": "x"}]})),
+        )
+    assert practice_wait(config, store, [{"id": "m"}]).endswith("1 kept so far, held out for the check")
+
+
+def test_a_deep_dream_writing_its_reading_into_the_prompt_is_still_reading(config, store):
+    """Live (Qwen3-1.7B): a pressed Deep Dream, waiting with no scene to
+    train, read and then wrote the prompt lessons (activity stage "prompt");
+    the learning section failed with ValueError (cycle_record_failed)."""
+    from songe.cycle import model_learning
+
+    config.learning = "dreams"
+    current = model_learning(config, store, "m", {"stage": "prompt", "kind": "deep"})["current"]
+    assert current["stage"] == "read"
+    assert [s["state"] for s in current["stages"]] == ["now", "ahead", "ahead", "ahead", "ahead"]
+
+
+def test_an_unknown_stage_shows_as_the_first_rather_than_failing(config, store):
+    from songe.cycle import model_learning, stages
+
+    assert stages("someday", "running")[0]["state"] == "now"
+    current = model_learning(config, store, "m", {"stage": "someday", "kind": "deep"})["current"]
+    assert current["stage"] == "read"

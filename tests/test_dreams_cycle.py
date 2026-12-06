@@ -199,6 +199,24 @@ def test_a_new_learning_window_starts_without_rejected_scenes(dreams):
     assert learner.get("practice_revisions") is None and learner.get(practice_pool.REJECTED) is None
 
 
+def test_a_dreams_check_time_counts_only_the_slices_it_ran_in(dreams, monkeypatch):
+    """The report's check time: a check stopped by the user's activity and
+    resumed hours later must not count the hours between."""
+    config, store = dreams
+    worker.run(config, store)
+    record = store.nights()[-1]["record"]
+    assert record["check_seconds"] >= 0 and "check_began" not in record
+    assert record["consolidate_seconds"] >= 0
+    clock = iter([1000.0, 1060.0, 9000.0, 9030.0])
+    monkeypatch.setattr(worker.time, "time", lambda: next(clock))
+    record = {}
+    record["check_began"] = worker.time.time()  # first slice: 60 s, then stopped
+    worker.check_time(record)
+    record["check_began"] = worker.time.time()  # resumed hours later: 30 s
+    worker.check_time(record)
+    assert record == {"check_seconds": 90.0}
+
+
 def test_the_cycle_records_which_drift_measure_gated(dreams):
     config, store = dreams
     result = worker.run(config, store)
@@ -523,6 +541,32 @@ def test_the_gate_shows_its_progress_while_checking(dreams):
     assert check["progress"] == {
         "done": progress["completed"], "total": progress["total"], "unit": "measured"
     }
+
+
+def test_the_check_reports_each_moment_as_it_goes(dreams, monkeypatch):
+    """#337: the count advances while the check runs, its total known from
+    the start, and the Now line says it ("checking the new version · n of N")."""
+    from songe.status import work_text
+
+    config, store = dreams
+    config.example_limit = 0
+    seen, night = [], store.night
+
+    def watched(*args, **kwargs):
+        progress = (kwargs.get("record") or {}).get("data_progress") or {}
+        if kwargs.get("phase") == "check" and progress.get("phase") == "check":
+            seen.append(dict(progress))
+        return night(*args, **kwargs)
+
+    monkeypatch.setattr(store, "night", watched)
+    worker.run(config, store)
+    done = [p["completed"] for p in seen]
+    assert len(set(done)) > 2 and done == sorted(done)
+    assert all(p["total"] >= p["completed"] for p in seen) and seen[0]["total"] > 0
+    middle = seen[len(seen) // 2]
+    assert work_text({"phase": "check", "data_progress": middle}) == (
+        f"checking the new version · {middle['completed']} of {middle['total']} moments"
+    )
 
 
 def test_examples_report_answers_compared_after_the_gate(dreams, monkeypatch):
@@ -1164,23 +1208,63 @@ def test_measuring_that_reaches_the_machine_s_edge_is_not_a_memory_strike(store)
     import time as _time
     from types import SimpleNamespace
 
+    from songe.config import Config
     from songe.schedule import ModelScheduler
 
     learner = store.scoped("m")
-    fake = SimpleNamespace(installation_store=store, store=learner)
-    learner.set("calibration", {"rows": [{"sequence": 256}, {"sequence": 512}]})
+    fake = SimpleNamespace(installation_store=store, store=learner, config_for=lambda m: Config())
+    learner.set("calibration", {"rows": [{"sequence": 256, "response_tokens": 128},
+                                         {"sequence": 512, "response_tokens": 128}]})
     launch = {"model": "m", "requested": True, "nights": 0, "at": _time.time() - 1}
     ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False, interrupted=True,
                             stopped_by="memory guard", memory_stop=True)
     assert learner.get("memory_wait") is None and learner.get("dream_capacity_edges") == 1
     assert store.get("requested_sleep") is True  # training follows
     # No limit recorded for the probe: measuring is done at what fit.
-    learner.set("calibration", {"rows": [{"sequence": 2048}], "progress": {"measured_sequence": 2048, "target_sequence": 6550}})
+    learner.set("calibration", {"rows": [{"sequence": 2048, "response_tokens": 128}],
+                                "progress": {"measured_sequence": 2048, "target_sequence": 6550}})
     learner.set("dream_capacity_edges", None)
     ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False, interrupted=True,
                             stopped_by="memory guard", memory_stop=True)
     progress = learner.get("calibration")["progress"]
     assert progress["complete"] is True and progress["completion_reason"] == "memory"
+
+
+def test_a_stop_before_any_size_that_can_train_is_measured_again(store):
+    """Live (#333, Qwen3.8-27B-FP8): measuring was stopped after its first
+    probe (15 tokens, one response token), with 256 tokens held for 4.5 GB.
+    The stop was taken as the edge of what fits: measuring was marked done,
+    no free memory could ever fit a training step, and the Dream waited
+    "for memory" every 5 s for over an hour with 60 GB of the card free."""
+    import time as _time
+    from types import SimpleNamespace
+
+    from songe.config import Config
+    from songe.schedule import ModelScheduler
+
+    learner = store.scoped("m")
+    fake = SimpleNamespace(installation_store=store, store=learner, config_for=lambda m: Config())
+    probe = {"sequence": 15, "response_tokens": 1, "token_chunk": 1}
+    learner.set("calibration", {
+        "rows": [probe | {"accumulation": 1}, probe | {"accumulation": 4}],
+        "held": [{"sequence": 256, "response_tokens": 1, "token_chunk": 1, "accumulation": 1,
+                  "kind": "sequence", "needed_bytes": 4_522_016_768}],
+        "progress": {"measured_sequence": 15, "target_sequence": 1273,
+                     "complete": False, "completion_reason": "partial"},
+    })
+    learner.set("last_memory_baseline", {"available": 181.5e9, "total": 188e9})
+    launch = {"model": "m", "requested": True, "nights": 0, "at": _time.time() - 1}
+    ModelScheduler.carry_on(fake, "m", launch, calibrating=True, failed=False, interrupted=True,
+                            stopped_by="memory guard", memory_stop=True)
+    # Still measuring (so the held size is measured again), after a memory
+    # wait with its back-off and its end note after MEMORY_TRIES.
+    assert learner.get("calibration")["progress"]["complete"] is False
+    assert learner.get("dream_capacity_edges") is None
+    assert learner.get("memory_wait")["try"] == 1
+    assert store.get("requested_sleep") is True
+    # Started on its own, the same stop holds learning for a back-off.
+    ModelScheduler.note_memory_hold(fake, "m", memory_stop=True, calibrating=True)
+    assert learner.get("memory_hold")["retry_after"] > _time.time()
 
 
 def test_measuring_inside_a_dream_is_its_own_step_not_training(config, store):
@@ -1419,10 +1503,13 @@ def test_a_deep_dreams_report_says_per_habit_before_and_after_and_why_it_was_ref
     from songe.cycle import dream_report
     from songe.wording import report_lines
 
-    for sid, session, lesson in (("uv", "c1", "Use uv."), ("pnpm", "c2", "Use pnpm."),
-                                 ("chef", "c3", "Start with Yes, chef.")):
+    for sid, session, lesson, text in (
+        ("uv", "c1", "Use uv.", "no, not pip. we use uv in this repo"),
+        ("pnpm", "c2", "Use pnpm.", "pnpm please, npm breaks the lockfile"),
+        ("chef", "c3", "Start with Yes, chef.", ""),
+    ):
         payload = {"id": sid, "session": session, "type": "correction", "source": "user",
-                   "lesson": lesson, "text": lesson, "exchanges": {"1": 1}, "revision": 1}
+                   "lesson": lesson, "text": text, "exchanges": {"1": 1}, "revision": 1}
         with store.connect() as db:
             db.execute("INSERT INTO signals VALUES (?,?,?,?,?,NULL)",
                        (sid, store.model_id, session, 1, json.dumps(payload)))
@@ -1450,9 +1537,12 @@ def test_a_deep_dreams_report_says_per_habit_before_and_after_and_why_it_was_ref
     assert report_lines(report) == [
         "1.0 drift 0.052 > 0.05",
         "0.5 worse as served: better 1, worse 6",
+        "0.5 drift 0.019 ≤ 0.05",
         "habits as served · before → after",
         "  1/2 → 2/2   Use uv.",
+        f"  {'':<11} said \"no, not pip. we use uv in this repo\"",
         "  1/1 → 0/1   Use pnpm.",
+        f"  {'':<11} said \"pnpm please, npm breaks the lockfile\"",
         f"  {'–':<11} Start with Yes, chef.",
     ]
     # Adopted, with each version also judged without notes: counted alone,
@@ -1460,7 +1550,26 @@ def test_a_deep_dreams_report_says_per_habit_before_and_after_and_why_it_was_ref
     rows = [r | {"alone": "win", "alone_by": "judge"} for r in judged]
     record = {"wake_scale": 1.0, "learned": [{"id": "l1", "text": "Use uv.", "signals": ["uv"], "learned": True}],
               "scale_evaluations": {"1.0": {"accepted": True, "reason": "Held-out improvement passed all checks",
-                                            "general_drift": 0.02, "judged": rows}}}
+                                            "general_drift": 0.02, "judged": rows}},
+              "consolidate_seconds": 2460.4, "check_seconds": 720.0}
     report = dream_report(record, store, 0.05)
     assert report["basis"] == "alone" and report["refused"] == [] and report["retired"] == 1
-    assert report_lines(report) == ["habits alone · before → after", "  0/2 → 2/2   Use uv. · note retired"]
+    # An adopted Dream shows its drift from the original too (it showed only
+    # for a strength refused for drift): many Dreams add up toward the limit.
+    assert report["drift"] == {"strength": "1.0", "drift": 0.02, "limit": 0.05}
+    # Training and check time apart (only the total "took" was shown), from
+    # the times the record stores.
+    assert report["times"] == {"train": 2460.4, "check": 720.0}
+    assert report_lines(report) == [
+        "1.0 drift 0.020 ≤ 0.05",
+        "train 41m · check 12m",
+        "habits alone · before → after",
+        "  0/2 → 2/2   Use uv. · note retired",
+        f"  {'':<11} said \"no, not pip. we use uv in this repo\"",
+    ]
+    # A Dream from before check_seconds was kept: training time alone.
+    del record["check_seconds"]
+    assert report_lines(dream_report(record, store, 0.05))[1] == "train 41m"
+    # Drift not measured: no line, nothing made up.
+    del record["scale_evaluations"]["1.0"]["general_drift"]
+    assert dream_report(record, store, 0.05)["drift"] is None

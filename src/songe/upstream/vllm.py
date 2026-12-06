@@ -184,6 +184,11 @@ class VLLM:
             await self.supervisor.restart(version)
             await self.load(version)
 
+    def owns_server(self):
+        supervisor = getattr(self, "supervisor", None)
+        process = getattr(supervisor, "process", None)
+        return process is not None and process.returncode is None
+
     async def park(self, on_snapshot=None):
         parked = [v | {"songe_requested": True} for v in await live_claims(self)]
         if on_snapshot:

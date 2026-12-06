@@ -67,6 +67,10 @@ class Config:
     quick_min_sessions: int = 1
     quick_quiet_seconds: float = 90.0
     quick_read_seconds: float = 300.0
+    # Reading alone (no Dream) starts after this much quiet, with a model
+    # already loaded, and stops the moment a request arrives: lessons are
+    # there to see and pick before any Dream (the Deep Dream panel).
+    idle_read_seconds: float = 12.0
     # Deep Dream (practice, training, checks) starts on its own only after
     # this much quiet, until gap prediction decides it; Dream starts one now.
     deep_quiet_seconds: float = 1200.0
@@ -334,6 +338,7 @@ class Config:
         for key in (
             "recordings_limit_gb",
             "idle_default_seconds",
+            "idle_read_seconds",
             "slice_default_seconds",
             "slice_max_seconds",
             "idle_history_min",

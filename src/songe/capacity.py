@@ -73,6 +73,65 @@ def machine(platform, config=None, max_age=60.0):
     return value
 
 
+_GPUS = {"at": 0.0, "value": None}
+
+
+def gpu_choice(config, platform=None, max_age=60.0):
+    """The Deep Dream panel's GPU chooser for one model, or None on a machine
+    with fewer than two GPUs: every GPU {id, name, free_gb, total_gb}, the
+    ones chosen ("all" or ids), and the ones a Deep Dream would train on
+    (ids), decided by the memory guard's own rule (memory.TrainingPlatform).
+    GPU readings are cached for max_age seconds (they are not free)."""
+    from types import SimpleNamespace
+
+    from .memory import TrainingPlatform
+
+    now = time.monotonic()
+    if _GPUS["value"] is None or now - _GPUS["at"] >= max_age:
+        if platform is None:
+            from .platform import current
+
+            platform = current()
+        try:
+            found = platform.accelerators()
+        except Exception:  # noqa: BLE001 - the chooser is optional
+            found = []
+        _GPUS.update(at=now, value=(platform.name, found))
+    name, found = _GPUS["value"]
+    cards = [a for a in found if a.kind in {"cuda", "rocm"}]
+    if len(cards) < 2:
+        return None
+    ids = [a.identifier or str(i) for i, a in enumerate(cards)]
+    try:
+        watched = TrainingPlatform(SimpleNamespace(name=name, accelerators=lambda: found), config)
+        uses = [ids[i] for i in watched.indices if i < len(ids)]
+    except (OSError, ValueError):
+        uses = []
+    # Whether the GPUs it trains on hold the model as it is (bf16), or it is
+    # loaded in 4-bit there (backends/torch.py needs_4bit, on total memory).
+    fits = None
+    try:
+        from .artifacts.storage import tensor_sizes
+
+        need = tensor_sizes(config.model, 1)[0]
+        held = sum(cards[ids.index(u)].memory_total for u in uses) * getattr(config, "memory_fraction", 1.0)
+        fits = bool(need) and need <= held if uses else None
+    except Exception:  # noqa: BLE001 - unknown: the panel says nothing about it
+        fits = None
+    chosen = (getattr(config, "torch_options", None) or {}).get("gpus", "all")
+    return {
+        "cards": [
+            {"id": ids[i], "name": a.name,
+             "free_gb": round(a.memory_free / 2**30, 1) if a.memory_free else None,
+             "total_gb": round(a.memory_total / 2**30) if a.memory_total else None}
+            for i, a in enumerate(cards)
+        ],
+        "chosen": "all" if chosen in (None, "all") else list(chosen),
+        "uses": uses,
+        "fits": fits,
+    }
+
+
 def model_billions(ref):
     """A local model's parameters in billions, from file headers only (no
     weights loaded); None when they cannot be read. Mixture-of-experts models

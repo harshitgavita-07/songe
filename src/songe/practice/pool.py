@@ -11,7 +11,9 @@
 
 import json
 
+from ..redact import redact_secrets_value
 from ..steps import digest
+from .frame import at_step, later_steps
 
 # One signal in this many keeps its scenes out of training, so the check
 # stage has practice the candidate never saw ("new practice"). Split by
@@ -78,8 +80,23 @@ def tools_digest(raw, tools):
     return _TOOLS_DIGESTS[key]
 
 
+def final_id(scene_id, later):
+    """A scene's sample id: its step the lesson is about. A walked scene's is
+    the step after its `later` earlier ones ("<scene>#s3"), so a sample written
+    before the walk (the first step) is never taken for it."""
+    return "practice:" + scene_id + (f"#s{later + 1}" if later else "")
+
+
 def practice_steps(store, split="train"):
-    """Kept scenes as steps: the training ones, or the held-out ones."""
+    """Kept scenes as steps: the training ones, or the held-out ones. One
+    sample per scene, at the step its lesson is about: the end of the
+    teacher's walk (practice/walk; frame.at_step), or the scene's moment when
+    it took no step on the way. The steps before it are context, never
+    trained: trained on every step of the walk, the student learned the
+    teacher's looking around (frontier-arms, Qwen3.8-27B: loops 1 -> 8 and
+    tool calls per task 20 -> 29 on the eval, the rule not learned); trained
+    on the last step only, the rule transferred (commit 0 -> 9 of 12, no
+    loops)."""
     with store.connect() as db:
         rows = db.execute(
             "SELECT rowid, payload, json_extract(payload,'$.tools') FROM practice"
@@ -91,7 +108,9 @@ def practice_steps(store, split="train"):
     waiting = not_admitted(store) if rows else set()
     steps = []
     for rowid, payload, tools in rows:
-        row = json.loads(payload)
+        # Redacted again as it is trained: a scene saved before scenes were
+        # redacted (practice.store.save) still never trains a secret.
+        row = redact_secrets_value(json.loads(payload))
         if not row.get("messages"):
             continue
         if (held_out(row["signal_id"], extra, released) or row["id"] in out_scenes) != (split == "held_out"):
@@ -100,7 +119,7 @@ def practice_steps(store, split="train"):
             continue
         steps.append(
             {
-                "id": "practice:" + row["id"],
+                "id": final_id(row["id"], later_steps(row)),
                 # Replay and clustering group a lesson's scenes together.
                 "conversation": "signal:" + row["signal_id"],
                 "split": split,
@@ -111,7 +130,7 @@ def practice_steps(store, split="train"):
                 # was kept by it (a plain chat's scene): what a note's test
                 # compares the new version's answer with (sleep.judged.learned).
                 "teacher_answer": row.get("teacher_answer"),
-                "context": row["messages"],
+                "context": at_step(row),
                 "tools": row.get("tools") or [],
                 "hindsight": [{"role": "user", "content": row["teacher_note"]}],
                 "action": {},
@@ -126,7 +145,7 @@ def practice_steps(store, split="train"):
 def not_admitted(store):
     """Ids of the lesson signals that may not be learned now (quick.admitted
     is the rule): a one-off correction that has not come up again, a lesson
-    the user took out of the prompt. Their scenes, written by an earlier
+    the user took out of the prompt or turned off (lessons.set_off). Their scenes, written by an earlier
     version or before the note was removed, are kept and not trained."""
     from ..reading.store import signals
     from .store import LESSON_TYPES, lesson_signals
@@ -143,13 +162,17 @@ def practice_revisions(store):
     after every one (live: 87 minutes of measuring, no training)."""
     with store.connect() as db:
         rows = db.execute(
-            "SELECT id, rowid, json_extract(payload,'$.signal_id') FROM practice"
+            "SELECT id, rowid, json_extract(payload,'$.signal_id'),"
+            " COALESCE(json_extract(payload,'$.later'), json_array_length(payload,'$.path'), 0) FROM practice"
             " WHERE model_id=? AND kept=1"
             " AND COALESCE(json_array_length(payload,'$.messages'), 0) > 0",
             (store.model_id,),
         ).fetchall()
     waiting = not_admitted(store) if rows else set()
-    return {"practice:" + scene: rowid for scene, rowid, signal in rows if signal not in waiting}
+    # The same ids practice_steps yields (its final step per scene): when they
+    # differed, the measured pool never matched and measuring started again
+    # and again, never training (live: quick eval, a two-step scene).
+    return {final_id(scene, later): rowid for scene, rowid, signal, later in rows if signal not in waiting}
 
 
 MOMENTS_PER_CONVERSATION = 3  # judged.PER_UNIT: a conversation's test moments

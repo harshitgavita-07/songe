@@ -758,7 +758,7 @@ def test_the_client_asks_for_a_plain_reply_the_way_a_user_does(store):
                     client=httpx.AsyncClient(transport=httpx.MockTransport(server)))
     messages = [{"role": "user", "content": "How do I add numpy?"}]
     first = asyncio.run(reader.reply(messages, max_tokens=384))
-    assert first == {"content": "uv add numpy", "finished": True, "reasoned": False}
+    assert first == {"content": "uv add numpy", "tool_calls": [], "finished": True, "reasoned": False}
     assert sent[0] == {"model": "m", "messages": messages, "temperature": 0, "max_tokens": 384, "stream": False}
     # A server that reasons first says so (either field name, or <think> text).
     assert asyncio.run(reader.reply(messages, max_tokens=384))["reasoned"] is True
@@ -794,7 +794,9 @@ ANSWERS = {
 
 
 def args(**given):
-    return {k: given.get(k, "") for k in ("path", "pattern", "command", "code", "content")}
+    from songe.practice.prompts import ARG_FIELDS
+
+    return {k: given.get(k, "") for k in ARG_FIELDS}
 
 
 # A scene that builds: one file, the agent reads it, then runs the tests.
@@ -809,6 +811,9 @@ SCENE = {
     "files": [{"path": "tax.py", "content": "def vat(x):\n    return x * 0.2\n"}],
     "request": "The VAT total is off by a cent, please fix it.",
     "steps": [{"say": "Looking at the code.", "tool": "read", "args": args(path="tax.py"), "output": ""}],
+    # No right steps: the scene is checked the old way (the forced choice);
+    # tests/test_practice_multistep.py covers scenes with them.
+    "right_steps": [],
 }
 ANSWERS["dream"] = SCENE
 
@@ -2832,3 +2837,100 @@ def test_a_step_s_line_shows_a_command_as_it_was_typed():
     # Arguments that are not JSON are shown as they are.
     assert call_line({"name": "shell", "arguments": "ls C:\\temp"}) == "shell ls C:\\temp"
 
+
+def test_a_user_who_says_the_same_thing_twice_said_it_twice():
+    """"Try again." as the reply to two different answers is two messages.
+    The timeline kept a message's first appearance only (so that a request
+    sent again, or a turn carried over a compaction, is not read twice), and
+    the second one vanished: no event for it, and the answers after it were
+    put under the turn before."""
+    from songe.reading import timeline
+
+    ask = {"role": "user", "content": "Make the test pass"}
+    again = {"role": "user", "content": "Try again."}
+    answers = [{"role": "assistant", "content": f"Attempt {n}."} for n in (1, 2, 3)]
+    history, rows = [ask], []
+    for n, answer in enumerate(answers, 1):
+        rows.append((n, {"messages": list(history)}, reply(answer), 200))
+        history += [answer, again]
+    # The last request is sent a second time (a retry): not said a third time.
+    rows.append((4, rows[-1][1], reply(answers[-1]), 200))
+    items = timeline.build(rows)
+    users = [it["content"] for it in items if it["kind"] == "user"]
+    assert users == ["Make the test pass", "Try again.", "Try again."]
+    # Each one sits before the answer it led to.
+    order = [(it["kind"], it.get("content") or it.get("text")) for it in items if it["kind"] in ("user", "action")]
+    assert order[:5] == [
+        ("user", "Make the test pass"), ("action", "Attempt 1."),
+        ("user", "Try again."), ("action", "Attempt 2."),
+        ("user", "Try again."),
+    ]
+    # Twice in a row with no answer between: two messages, and still two when resent.
+    twice = [(1, {"messages": [ask, answers[0], again, again]}, reply(answers[1]), 200)]
+    assert [it["content"] for it in timeline.build(twice * 2) if it["kind"] == "user"] == ["Try again."] * 2
+    # A request whose history was never recorded (Songe started in the
+    # middle of the conversation) holds a copy that was never read. Sent
+    # again, it is still one message.
+    go, yes = {"role": "user", "content": "go"}, {"role": "user", "content": "yes"}
+    late = (1, {"messages": [go, answers[0], yes, answers[1], yes]}, reply(answers[2]), 200)
+    assert [it["content"] for it in timeline.build([late]) if it["kind"] == "user"] == ["yes"]
+    assert [it["content"] for it in timeline.build([late, late]) if it["kind"] == "user"] == ["yes"]
+    # And said once more after that, it is read once more.
+    more = (2, {"messages": [go, answers[0], yes, answers[1], yes, answers[2], yes]}, reply(answers[0]), 200)
+    assert [it["content"] for it in timeline.build([late, late, more, more]) if it["kind"] == "user"] == ["yes", "yes"]
+    # A turn carried over a compaction is still read once.
+    kept = [(1, {"messages": [ask]}, reply(answers[0]), 200),
+            (2, {"messages": [{"role": "user", "content": "The conversation so far was summarized: ..."}, ask,
+                              answers[0], again]}, reply(answers[1]), 200),
+            (3, {"messages": [{"role": "user", "content": "The conversation so far was summarized: ..."}, again]},
+             reply(answers[2]), 200)]
+    said = [it["content"] for it in timeline.build(kept) if it["kind"] == "user"]
+    assert said.count("Make the test pass") == 1 and said.count("Try again.") == 1
+
+
+
+async def test_an_unreadable_conversation_is_not_read_again_until_something_changes(config, store, monkeypatch):
+    """A conversation with an answer that cannot be read stays unread and its
+    failed answer is not cached; each tick read it again. Live (Qwen3-1.7B, a
+    pressed Deep Dream waiting): "reader_stats calls=1 cached=41" every 6 s
+    for 32 min, the same one question each time."""
+    config.learning = "dreams"
+    registry.migrate(config, store)
+    registry.observe(config, store, "learner")
+    registry.set_learning(store, "learner", "all")
+    record_session(store)
+    learner = store.scoped("learner")
+    monkeypatch.setitem(ANSWERS, "responsible", "no JSON here")
+    scheduler, asked = scheduler_for(config, store, monkeypatch, loaded=["learner"])
+    from songe.reading import client as reading_client
+
+    def server(request):
+        body = json.loads(request.content)
+        if "response_format" not in body:  # the off-schema answer asked again plainly
+            asked.append((body["model"], "plain"))
+            return httpx.Response(200, json={"choices": [{"message": {"content": "still no JSON"}}]})
+        name = body["response_format"]["json_schema"]["name"]
+        asked.append((body["model"], name))
+        return httpx.Response(200, json={"choices": [{"message": {"content": json.dumps(ANSWERS[name])}}]})
+
+    monkeypatch.setattr(
+        reading_client.httpx, "AsyncClient",
+        lambda **k: REAL_CLIENT(transport=httpx.MockTransport(server), **k),
+    )
+    assert await scheduler.read_sessions() == 0
+    assert asked and len(reading.pending(learner)) == 1  # stays unread
+    asked.clear()
+    for _ in range(3):  # later ticks, nothing new
+        assert await scheduler.read_sessions() == 0
+        assert await scheduler.read_sessions(practice=True, only="learner") == 0
+    assert asked == []
+    # A new conversation sets off a read again, and the unreadable one is
+    # tried again with it.
+    record_session(store, ask="fix the other failing test")
+    await scheduler.read_sessions()
+    assert ("learner", "responsible") in asked
+    # Read once more, the answer now readable: it is read.
+    monkeypatch.setitem(ANSWERS, "responsible", {"steps": [2], "reason": "it edited the wrong file"})
+    record_session(store, ask="and a third one")
+    await scheduler.read_sessions()
+    assert reading.pending(learner) == []

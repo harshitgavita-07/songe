@@ -10,6 +10,7 @@ from .prompts import paired_prompts
 
 XML_FUNCTION = re.compile(r"^\s*<function=([^>\s]+)>(.*)</function>\s*$", re.S)
 XML_PARAMETER = re.compile(r"<parameter=([^>\s]+)>\n?(.*?)\n?</parameter>", re.S)
+REFERENCE_BATCH = 4
 
 
 def xml_call(segment, tools):
@@ -151,18 +152,35 @@ def references(base, steps, *, cache=None):
         raise ValueError(
             "Gate references require held-out real data, fixed anchors or the drift set"
         )
-    refs = []
+    prepared = []
     for step in steps:
         getattr(base, "boundary", base.check)()
         prompt, teacher = paired_prompts(
             base.tokenizer, step, base.config, check_length=False
         )
         y = cache.get(prompt, base.config.response_tokens) if cache else None
+        prepared.append([step, prompt, teacher, y, y is None])
+    batch = getattr(base, "rollouts", None)
+    missing = [row for row in prepared if row[3] is None]
+    if callable(batch):
+        for start in range(0, len(missing), REFERENCE_BATCH):
+            group = missing[start:start + REFERENCE_BATCH]
+            if len(group) < 2:
+                continue
+            # A reference is sampled from the original base, even if a
+            # practice row carries its note-teacher's cached training target.
+            with base.base():
+                answers = batch([row[0] | {"teacher_answer": None} for row in group], [7613] * len(group))
+            for row, answer in zip(group, answers, strict=True):
+                row[3] = answer  # None: long context / batch did not fit; sample alone.
+    refs = []
+    for step, prompt, teacher, y, fresh in prepared:
+        getattr(base, "boundary", base.check)()
         if y is None:
             with base.base():
                 y, _, _ = base.sample(prompt, seed=7613)
-            if cache:
-                cache.put(prompt, base.config.response_tokens, y)
+        if cache and fresh:
+            cache.put(prompt, base.config.response_tokens, y)
         refs.append(
             {
                 "id": step["id"],
@@ -170,6 +188,7 @@ def references(base, steps, *, cache=None):
                 "prompt": prompt,
                 "teacher": teacher,
                 "y": y,
+                "sampled_now": fresh,
                 "tools": step.get("tools", []),
                 "tool_step": bool(step.get("action", {}).get("tool_calls")),
             }
@@ -386,7 +405,7 @@ def drift_choice(general, drift_values, drift_refs, config):
     return info["drift_set"], info
 
 
-def measure_row(base, candidate, r, views):
+def measure_row(base, candidate, r, views, *, text=None):
     """One held-out moment for one version: the score against the cycle's
     teacher and the health of the version's own answer."""
     # The prompt is read once for the score and the answer.
@@ -395,9 +414,10 @@ def measure_row(base, candidate, r, views):
         base, candidate, r["prompt"], r["teacher"], r["y"], hindsight=True, views=views,
         state=state,
     )
-    _, text, _ = candidate.sample(
-        r["prompt"], seed=7613, **({} if state is None else {"state": state})
-    )
+    if text is None:
+        _, text, _ = candidate.sample(
+            r["prompt"], seed=7613, **({} if state is None else {"state": state})
+        )
     state = None
     return {
         "kl": kl,
@@ -495,9 +515,16 @@ def evaluate(
     if not rows:
         return drift
     rows = checkpoint.setdefault("rows", [])
+    decode = getattr(candidate, "sample_text", None) if identical else None
     for r in refs[len(rows) :]:
         getattr(candidate, "boundary", candidate.check)()
-        measured = kept(kept_as, "row", r, lambda r=r: measure_row(base, candidate, r, views))
+        # A first Dream's incumbent is the original base: its reference is
+        # already its own sampled answer, if written in this check. Old cached
+        # references may predate runtime/sampling changes and are sampled anew.
+        measured = kept(kept_as, "row", r, lambda r=r: measure_row(
+            base, candidate, r, views,
+            **({"text": decode(r["y"])} if callable(decode) and r.get("sampled_now") else {}),
+        ))
         rows.append({"id": r["id"], "conversation": r["conversation"], "drift": drift, **measured})
         commit()
     return rows

@@ -221,7 +221,14 @@ or by auto-dream:
   conversation three of its scenes are kept out, and at least half of them
   train. An undo lets
   absorbed notes come back.
-- Reading happens only inside a Dream. In idle moments (auto-dream on): after
+- Short pauses read alone (auto-dream on): after `idle_read_seconds` (12 s)
+  of quiet, with the learner's own model already loaded (never loaded for
+  it), new conversations are read into lessons, newest first, stopping the
+  moment a request arrives; no practice, no prompt lessons. So lessons are
+  there to see and pick before any Dream. Never while a Deep Dream is under
+  way (pressed, running, or its night ready or interrupted): neither idle
+  reading nor a Quick Dream starts beside it; conversations are still
+  recorded and a later Quick Dream reads them. After
   `quick_quiet_seconds`, an automatic Quick Dream (the newest unread
   conversations for at most `quick_read_seconds`, then the prompt lessons; a
   backlog is worked through by successive Quick Dreams and by Deep Dream);
@@ -231,10 +238,73 @@ or by auto-dream:
   So the version it trains is checked against the prompt the user will have,
   with the lessons of every conversation read. A Deep Dream under way resumes
   in any pause.
-- The cycle section carries `lessons` ([{id, text, count, added_at}]), `quick`
+- Lesson choices (`lessons.py`, per learner key `lesson_choices`: {"off":
+  [signal ids], "edits": {signal id: text}}). `{"action": "lesson_off", "model",
+  "id", "off": true|false}` turns a lesson off (or on): `id` is a prompt
+  lesson's id or any signal id of a Deep Dream lesson (its whole cluster).
+  Off, none of its signals is practised, its written scenes are not trained,
+  it leaves the prompt now (not as removed) and stays out of every later
+  Dream, a new correction on it included, until turned on.
+  `{"action": "edit_lesson", "model", "id", "text"}` (at most 600
+  characters): the user's wording replaces the read lesson for the prompt
+  (kept as written by later Quick Dreams) and for practice (its scenes are
+  dropped and written again from it); the short label derives from the full
+  text without cutting specifics. `{"action": "read", "model"}` reads the
+  waiting conversations now (the Deep Dream panel's "Read them first").
+- Import Previous Lessons (`inherit.py`): lessons are text, so a model the
+  user switches to can take those of their other models; never on its own.
+  `deep_lessons.importable` is `{lessons, models: [{model, name, lessons:
+  [panel lesson]}]}`, or null when no other model has a lesson this one
+  lacks: every lesson of another model (practised or already trained into
+  it), newest model first; not a preference the user removed (there or
+  here), nor one this model already has (the same signal, or worded alike);
+  one found on several models comes once, from the newest; one turned off
+  there is listed off. `{"action": "import_lessons", "model"}` copies them
+  all: signals (payload `inherited_from`: the source model), wording and off
+  choices, same-wish links, practice scenes (kept and dropped) and their
+  held-out choices; never versions. Imported lessons are this model's own
+  from then on; the panel lists them under `From <model>` with their
+  checkboxes shown (`lesson_off` unticks one).
+  `{"action": "dismiss_import", "model"}` (Not now) hides the offer until it
+  holds a lesson it did not hold then (per learner key `import_dismissed`).
+  `songe forget` keeps imported lessons, stripped of what quoted a
+  conversation (`inherit.KEPT_FIELDS`, marked `forgotten`) and turned off;
+  their scenes go. The panel lists them (`forgotten`), on or off, never
+  counted in `on`: without their conversations they cannot be practised.
+  Already does this (`inherit.check_imported`, before practice is written,
+  in idle time or a pressed Deep Dream): each imported lesson that is on
+  and has scenes from its model has up to 10 of them asked again of this
+  model, without and with the note (`practice.checks.changes`). A scene
+  says "already" when the answer is the same or the judge never prefers
+  the one with the note and finds this one follows; "needed" when the note
+  helps; else "unknown". At least 70% of its scenes "already", and at
+  least two (`ALREADY_SHARE`, `MIN_ALREADY`): the lesson is not
+  practised or trained while it has only imported signals (a correction of
+  this model's own brings it back); otherwise it is trained. Verdicts per
+  learner key `imported_checks` (with up to 2 example scenes each: request,
+  this model's answer without and with the lesson, what the judge found;
+  forget deletes them); the panel marks the lesson `already`, shows how
+  many scenes said so, opens the examples on a click (`check`), and
+  leaves it out of `on`.
+- The cycle section carries `lessons` ([{id, text, count, added_at, edited}]),
+  `deep_lessons` ({lessons: [{id, text, label, corrections, conversations,
+  off, edited, scenes, sources, from, forgotten, already, check}], on, unread, importable}: `from` the
+  model an imported lesson came from, else null; what a Deep Dream would practise
+  and train, off ones included and marked; `unread` conversations not read
+  yet; `sources` where a lesson comes from, newest first, at most 6:
+  [{conversation, at, said, kind}]: the conversation named by its earliest
+  request's first user message (clipped to 60 characters; after a compaction
+  the request at the correction opens with the summary, so the session's
+  first request is used), when the correction was made, the user's own words
+  (clipped to 90 characters; empty for what the work showed) and kind
+  (said | test | tool | outcome). Never a whole conversation or tool output.
+  The page shows them in a popover on the evidence line (hover, keyboard
+  focus or a tap; at most 4 rows and "and N more"); `waiting` ({total,
+  lessons}) is the same list without the off ones), `quick`
   (the last Quick Dream: {at, added, lessons, version, consolidated}) and
   `waiting` ({total, lessons: [{text, count}]}: lessons not in the prompt and
-  not trained yet, for a Deep Dream). `forget` clears the lessons.
+  not trained yet, for a Deep Dream). `forget` clears the lessons (imported
+  ones stay, turned off: see Import Previous Lessons).
 - The learning page (states):
   - a Deep Dream running: the learning view (banner, stages, Pause, Cancel);
   - the newest Dream is a Deep Dream not seen yet: its report (outcome, what
@@ -246,9 +316,17 @@ or by auto-dream:
     Dream's record loads from /api/cycles/<id>); "Now · N preferences in the
     prompt · M skills waiting for a Deep Dream · View";
   - a Quick Dream running: one line on top of the dashboard.
-  View opens a read-only panel, "What it has learned": the preferences in the
-  prompt and a collapsed "Waiting for a Deep Dream (N)". No editing for now:
-  lessons are Songe's decision (`remove_lesson` stays in the API, unused).
+  View opens "What it has learned": the preferences in the prompt (Edit, Turn
+  off, Remove) and a collapsed "Waiting for a Deep Dream (N)" with each
+  lesson's evidence, a checkbox (on/off) and Edit.
+  Dream → Deep Dream opens a panel instead of starting at once: the lessons
+  it will train (label, evidence), a note when conversations are not read
+  yet (Read them first, or start without them), one large "Start Deep Dream
+  · N lessons" button (the default), and "Edit lessons" (checkboxes and
+  wording; unchecking turns a lesson off for later Dreams too). The setting
+  `deep_auto_start` (PATCH /api/settings, in `settings`): "Always start with
+  these lessons": the panel shows, a bar fills the Start button for 3 s, then
+  the Deep Dream starts; any click in the panel stops the countdown.
 - The cycle section carries `dreams` ([{id, kind: quick|deep, at, seen, …}]:
   deep: outcome, reason, version, improved; quick: lessons, changes {added,
   reworded: [{before, after}], dropped}) and `quick_running`. A Quick Dream
@@ -470,7 +548,7 @@ contexts or performing model inference.
 
 `GET /api/state`, `GET /api/nights`, `GET /api/nights/{id}`, `GET /api/scoreboard`, `GET /api/settings`, `GET /api/cycles`, `GET /api/cycles/{id}` (draft, see Learning cycle), `POST /api/control` `{action: pause|resume|sleep_now|dream|undo|forget|model, ...}` (JSON + Origin check as today), `PATCH /api/settings` for the few user-facing settings (model, schedule default, upstream, `cloud`). The CLI and TUI use the same endpoints when the service runs, and the store directly when it does not.
 
-Learn with a cloud model (`songe/cloud/`, optional, off by default): `settings.cloud` summarises it (enabled, provider, model, budget, the key as `{set, tail, source}` only, tonight's calls and cost). `PATCH /api/settings {cloud: {enabled, provider, base_url, model, budget_usd, api_key, accept_disclaimer}}`: `api_key` is write-only (it goes to the OS keychain, or a 0600 file without one); `enabled: true` needs the current disclaimer accepted and runs the probe first, and stays off with a 400 and the probe's plain result if it fails. `GET /api/cloud`: summary, disclaimer text and version, suggested models, the latest night's calls. `POST /api/cloud/test`: probe the saved settings. Every call is a row in `cloud_calls` (purpose, model, redacted size and preview, tokens, cost, ok/error); a full cycle record lists its Dream's calls as `cloud_calls`. Only the Dream may call it; the proxy's upstream stays local.
+Frontier distillation (`songe/cloud/`, `songe distill`; `songe cloud` and `songe frontier` are unlisted aliases; optional, off by default; the Dream learns with a cloud model): `settings.cloud` summarises it (enabled, provider, model, budget, the key as `{set, tail, source}` only, tonight's calls and cost). `PATCH /api/settings {cloud: {enabled, provider, base_url, model, budget_usd, api_key, accept_disclaimer}}`: `api_key` is write-only (it goes to the OS keychain, or a 0600 file without one); `enabled: true` needs the current disclaimer accepted and runs the probe first, and stays off with a 400 and the probe's plain result if it fails. `GET /api/cloud`: summary, disclaimer text and version, suggested models, the latest night's calls. `POST /api/cloud/test`: probe the saved settings. Every call is a row in `cloud_calls` (purpose, model, redacted size and preview, tokens, cost, ok/error); a full cycle record lists its Dream's calls as `cloud_calls`. Only the Dream may call it; the proxy's upstream stays local. Uses (purpose): `test` (the probe), `judge` (the yes/no question in the check, sleep/judged.py; one answer per call on an API, up to 12 per call on an agent CLI, each item judged on its own and answered as a JSON list `[{id, follows}]`, an item missing from the reply unreadable) and `sfd`: with it on, each kept agent practice scene is sent as plain turns (the scene's system prompt, its made-up lead-up, its tools listed as text, the lesson as "The user expects this in all their work") for the agent's next action at the step the lesson is about (`practice/sfd.py`). The local model rewrites that answer in its own words; on vLLM it first scores the answer token by token and writes on from where it is confident (the hand-off). The rewrite is appended to the scene's `teacher_note` ("A reference response for this situation, written by a stronger model: …"), so training's teacher sees it, unless the rewrite is not the step the lesson is about (it looks around instead): then the plain note stays and `dropped: "not at the step"` is recorded; `row["sfd"] = {version: handoff | rewrite, kept_share (handoff), text, dropped?}`. Any failure leaves the plain note; once the cloud is unavailable (budget, key) the rest of that practice asks no more. The practice summary counts `sfd` (references added) and `sfd_by` {version or why dropped: n} of the kept scenes. The nightly budget always binds: a cost the provider does not report is counted at the provider's own prices, else the model's list price (`cloud/catalog.LIST_PRICES`, cost_source `list`), else a cautious estimate ($10/M tokens sent, $50/M back, cost_source `estimate`); `tonight.estimated` and `settings.cloud.cost_basis` say so, and the dashboard marks such costs "≈ … (estimated)". The disclaimer (version 2) names both uses. Agent CLI providers (`cloud/agents.py`): `provider: claude-code | codex` runs the user's own logged-in CLI instead of an API (no key, no base URL; `model` optional, blank = the CLI's default). One non-interactive run per call, the redacted messages flattened into one prompt on stdin, cwd a fresh empty temp folder removed afterwards, environment inherited with nothing added, 180 s timeout. Claude Code: `claude -p --output-format json --tools "" --strict-mcp-config --no-session-persistence --setting-sources "" --settings '{"disableAllHooks": true}' --system-prompt <answer directly> [--model M]` (never `--bare`: it turns off the subscription login; `--setting-sources ""` keeps CLAUDE.md instructions and memory out); Codex: `codex exec --sandbox read-only --skip-git-repo-check --ephemeral -C <tmp> --json -o <tmp>/answer.txt -c <lean overrides> [-m M] -` (agents.LEAN: its optional tools, shell and web search off, the answer-directly instructions as `model_instructions_file`, no skills list or permissions/environment notes, each MCP server in its config.toml `enabled=false`). Ledger rows: `cost_source: "subscription"`, `cost_usd` 0, tokens as reported. Budget: `budget_calls` per night (default per agent: Claude Code 200, Codex 20, roughly 5k to 15k tokens in per Codex call, said in its disclaimer lines; the probe's calls not counted; `tonight.calls_counted`). `limited: {night, provider, reason}` stops that provider's calls for the rest of the night: its plan's usage limit ("Claude Code usage limit reached · stopped for tonight"), the CLI missing or unable to start (logged unsent, not counted), or two timeouts in a row; another provider is not stopped by it. Not logged in turns it off with what to run; anything else (overloaded, a 5xx, a Codex warning before a completed answer) fails only that call. No agent is run, by the probe or the Test button, before its disclaimer lines (and for Codex its file access) are accepted. The disclaimer for an agent adds a line on its login, plan terms and limits and is accepted per provider (`disclaimer_for`); Codex also needs `accept_codex_file_access: true` (`codex_files_accepted_at`; CLI `--accept-codex-file-access`), shown wherever Codex is chosen (`CODEX_FILE_ACCESS`). `settings.cloud` adds `kind` (api|agent), `budget_calls`, `calls_left`, `limited`, `codex_files_accepted`; `GET /api/cloud` adds `agents` [{id, label, found, path, version, lines}] and `codex_warning`. PATCH accepts `budget_calls` and `accept_codex_file_access`.
 
 `POST /api/control` accepts `{action:"model", model:<upstream id>, level:"off"|"new"|"all"}`
 (legacy `enabled:<bool>` maps true → `new`, false → `off`)
@@ -483,6 +561,9 @@ last_update, last_trained), `idle_seconds`, `training_model`, and `training` (mo
 phase, progress, data_progress, measured optimizer step / total_steps during
 training). Each cycle names its model. Calibration reports
 its phase and completed/planned measurements; training reports committed optimizer steps from its durable plan/checkpoint and measured ETA.
+A Deep Dream's check reports `data_progress` `{phase: "check", completed, total, unit: measured | compared}`
+as each moment is measured; the Now line says "Checking the new version · 7 of 24 moments", and a Dream
+press refused meanwhile says "a Deep Dream is checking its new version · 7 of 24 moments".
 
 ### Per-model pipeline metrics (current)
 
@@ -599,6 +680,23 @@ status lines.
   which is never trained on.
 - **Real tasks never enter training.** Only practice scenes and rehearsal are
   trained on.
+- **A practice scene (an agent's) is trained at one step: the one its lesson
+  is about.** The scene writer names it (the last of its right steps); the
+  teacher (the model with the note, "The user expects this in all their
+  work:" and the lesson, the user's own wording when they edited it) walks
+  the scene to it (`practice/walk.py`: its other calls are done in the scene,
+  file results computed, shell output written by the model, nothing run;
+  `reached`), and the scene is kept only when, at that step, both the student
+  and the teacher take it and the teacher's version follows the lesson where
+  the student's does not (`changes`, the teacher's answer taken from its
+  walk). The walk's earlier steps are the sample's context, never trained
+  (`pool.practice_steps`, id `<scene>#s<n>` for a walked scene;
+  `practice_revisions` counts the same ids; a row keeps only that context,
+  `step_context`, and the count of steps before it, `later`): trained on every step of the
+  walk, the student learned the teacher's looking around (frontier-arms,
+  Qwen3.8-27B: loops on the eval 1 -> 8, tool calls per task 20 -> 29, the
+  rule not learned); trained on the last step only, the rule transferred
+  (commit messages 0 -> 9 of 12, no loops).
 
 **Where it is served**
 
@@ -672,7 +770,7 @@ status lines.
 // Practice: one line per scene, so surfaces can list them plainly.
 {
   "written": 137, "kept": 112, "dropped": 25,
-  "dropped_by": {"<check code>": 25},   // built | decision | parses | not_copy | matters | changes
+  "dropped_by": {"<check code>": 25},   // built | decision | parses | not_copy | reached | matters | changes
   "recent": [PracticeLine]        // newest 5; all in the full record
 }
 // PracticeLine
@@ -729,9 +827,14 @@ status lines.
 // the Result stage and by `songe status`.
 {
   "strength": "1.0", "basis": "alone" | "served", "retired": 1,
-  "habits": [{"lesson": "Use uv.", "before": 0, "after": 2, "of": 2, "retired": true}],
+  "habits": [{"lesson": "Use uv.", "before": 0, "after": 2, "of": 2, "retired": true,
+              "said": "no, not pip. we use uv in this repo" | null}],  // the user's words it came from
+  "times": {"train": 2460.4 | null, "check": 720.0 | null},  // seconds: record.consolidate_seconds,
+                                  // record.check_seconds (each summed over slices)
   "refused": [{"strength": "1.0", "reason": "drift_limit" | "worse" | "not_learned" | "not_better" | Result.reason,
-               "better": 1, "worse": 6, "drift": 0.052, "limit": 0.05}]  // each strength refused
+               "better": 1, "worse": 6, "drift": 0.052, "limit": 0.05}],  // each strength refused
+  "drift": {"strength": "1.0", "drift": 0.021, "limit": 0.05} | null  // the reported strength's
+                                  // KL from the original on general prompts, when within the limit
 }
 
 // Example

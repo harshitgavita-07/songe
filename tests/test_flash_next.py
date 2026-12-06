@@ -125,6 +125,14 @@ def test_the_fp8_checkpoint_loads_packed_and_answers_as_the_dense_model(tmp_path
         "mlp.shared_expert.gate_proj", "mlp.shared_expert.up_proj", "mlp.shared_expert.down_proj",
     }
 
+    # The disk budget counts an adapter on those layers only, not on every
+    # expert matrix (1026 GB asked of a 340 GB disk, live).
+    from songe.artifacts.storage import tensor_sizes
+
+    lora = sum(8 * (x.in_features + x.out_features) * 4
+               for n, x in loaded.named_modules() if re.fullmatch(targets, n))
+    assert tensor_sizes(tmp_path, 8)[1] == lora
+
 
 def test_flash_next_needs_no_fp8_kernels_and_keeps_peft_names(tmp_path):
     from songe.backends.quantized import missing_packages
@@ -161,3 +169,58 @@ def test_decoding_with_experts_in_host_ram_takes_the_batched_path():
         loop = experts(x, index, weights)
     assert calls == [1]
     torch.testing.assert_close(batched, loop, rtol=1e-4, atol=1e-4)  # summed in another order
+
+
+def test_a_conversion_child_is_sized_by_its_caller_not_as_a_copy_of_it(monkeypatch):
+    """Calibration exports the LoRA from the trainer, which holds Flash-Next's
+    experts in host RAM (69 GB): the converter is budgeted at its own size."""
+    import pytest
+
+    from songe import memory
+
+    seen = {}
+
+    class Stop(Exception):
+        pass
+
+    def baseline(platform, **kwargs):
+        seen.update(kwargs)
+        raise Stop
+
+    monkeypatch.setattr(memory, "capture_baseline", baseline)
+    parent = SimpleNamespace(process_bytes=lambda pid: 69 * 10**9)
+    for child, expected in ((None, 69 * 10**9), (3 * 10**9, 3 * 10**9)):
+        with pytest.raises(Stop):
+            memory.guarded_run(["true"], platform=parent, child_bytes=child)
+        assert seen["required_bytes"] == expected
+
+
+def test_a_gguf_lora_export_asks_disk_for_the_lora_not_the_base(tmp_path, monkeypatch):
+    """Flash-Next's 145 MB LoRA waited for 173 GB of free disk (its base)."""
+    import pytest
+
+    from songe.artifacts import storage
+    from songe.models import convert
+    from songe.sleep import fuse
+
+    base, adapter = tmp_path / "base", tmp_path / "adapter"
+    base.mkdir()
+    adapter.mkdir()
+    (base / "model.safetensors").write_bytes(b"\0" * 10_000)
+    (adapter / "adapter_model.safetensors").write_bytes(b"\0" * 100)
+    asked = []
+
+    class Stop(Exception):
+        pass
+
+    def disk(directory, required):
+        asked.append(required)
+        raise Stop
+
+    monkeypatch.setattr(convert, "require_disk", disk)
+    monkeypatch.setattr(storage, "artifact_root", lambda config, store: tmp_path)
+    platform = SimpleNamespace(data_dir=lambda: tmp_path)
+    with pytest.raises(Stop):
+        fuse.export_candidate(SimpleNamespace(model=str(base)), "gguf-lora", adapter,
+                              tmp_path / "lora.gguf", platform, lambda: None)
+    assert asked == [300]

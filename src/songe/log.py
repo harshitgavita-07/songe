@@ -828,7 +828,13 @@ class Store:
             # Read sessions, their signals, the model's answers and practice
             # scenes quote the conversations: the same forget applies.
             db.execute("DELETE FROM read_sessions")
+            # Imported lessons stay, without what quoted a conversation, and
+            # turned off (inherit.py): the user turns one on again.
+            from .inherit import restore_after_forget, through_forget
+
+            imported = through_forget(db)
             db.execute("DELETE FROM signals")
+            restore_after_forget(db, imported)
             db.execute("DELETE FROM reading_cache")
             db.execute("DELETE FROM practice")
             db.execute("DELETE FROM pruned_sessions")
@@ -862,6 +868,11 @@ class Store:
             )
             db.execute(
                 "DELETE FROM state WHERE key IN ('wake_last','dream_volume') OR key LIKE 'model:%:wake_last' OR key LIKE 'model:%:dream_volume'"
+            )
+            # The "already does this" check's evidence quotes practice scenes,
+            # which go above (inherit.check_imported).
+            db.execute(
+                "DELETE FROM state WHERE key='imported_checks' OR key LIKE 'model:%:imported_checks'"
             )
             # Quick Dream lessons are written from the conversations.
             db.execute(
@@ -1568,7 +1579,7 @@ class Store:
     def scoreboard_from_steps(self):
         from datetime import datetime, timezone
 
-        from .steps import tool_outcome, valid_action
+        from .steps import tool_calls, tool_outcome, valid_action
 
         errors = {
             "tool_error",
@@ -1603,7 +1614,7 @@ class Store:
                 action = step["action"]
                 key = (
                     digest(
-                        [c.get("function", c) for c in action.get("tool_calls", [])]
+                        [c.get("function", c) for c in tool_calls(action)]
                         or action
                     )
                     if failed

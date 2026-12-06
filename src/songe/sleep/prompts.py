@@ -1,6 +1,8 @@
 import copy
 import json
 
+from ..steps import tool_calls
+
 
 class UnusableStep(ValueError):
     pass
@@ -201,12 +203,13 @@ def practice_aside(note, tools=False):
     }
 
 
-def practice_messages(scene, note, *, merged=False):
+def practice_messages(scene, note, *, merged=False, tools=False):
     """A practice scene as its teacher is asked it: the scene, then the note
     as an aside. merged: for a chat template that takes no second user
     message in a row, the aside goes at the end of the last user message
-    (as paired_prompts does when rendering fails)."""
-    aside = practice_aside(note)
+    (as paired_prompts does when rendering fails). tools: an agent's scene,
+    asked for its action as training asks it (paired_prompts)."""
+    aside = practice_aside(note, tools=tools)
     if not merged:
         return [*scene, aside]
     messages = copy.deepcopy(scene)
@@ -234,7 +237,7 @@ def paired_prompts(
             if any(p.get("type") != "text" for p in content):
                 raise UnusableStep("Multimodal experience is serve-only in v1")
             message["content"] = "".join(p["text"] for p in content)
-        for call in message.get("tool_calls", []):
+        for call in tool_calls(message):
             # Transformers templates expect decoded function arguments.
             args = call.get("function", {}).get("arguments")
             if isinstance(args, str):

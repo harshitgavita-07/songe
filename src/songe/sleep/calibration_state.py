@@ -139,6 +139,17 @@ def coverage(config, rows, target):
     )
 
 
+def can_train(config, calibration):
+    """Whether a measured row has the response length training uses; sizing
+    (choose_size) admits nothing without one. The first probe of a short
+    prompt has one response token: it measures loading, not a training step
+    (#333: stopped after it, a Dream waited for memory that never helps)."""
+    return any(
+        dimensions(r)[1] >= config.response_tokens
+        for r in (calibration or {}).get("rows", [])
+    )
+
+
 _GROWTH = {}
 
 

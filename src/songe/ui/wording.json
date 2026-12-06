@@ -18,6 +18,10 @@
     "ahead": ""
   },
   "unit": {
+    "gpus": [
+      "GPU",
+      "GPUs"
+    ],
     "moments": [
       "moment",
       "moments"
@@ -74,6 +78,10 @@
       "conversation",
       "conversations"
     ],
+    "tokens": [
+      "token",
+      "tokens"
+    ],
     "chars": [
       "char",
       "chars"
@@ -81,6 +89,10 @@
     "answers_right": [
       "answer it already got right",
       "answers it already got right"
+    ],
+    "corrections": [
+      "correction",
+      "corrections"
     ]
   },
   "signal_type": {
@@ -214,6 +226,10 @@
   "remove_lesson": "Remove",
   "remove_lesson_title": "Remove this preference from new sessions",
   "remove_lesson_confirm": "Remove this preference? New sessions stop getting it · not added again",
+  "forget": "Delete recordings",
+  "forget_title": "Delete recorded conversations and the preferences read from them · learned versions stay",
+  "forget_confirm": "Delete recorded conversations and preferences? Learned versions stay · learning pauses",
+  "forgotten": "Conversations and preferences deleted · learned versions kept · learning paused",
   "undo_quick": "Undo this Quick Dream",
   "undo_quick_confirm": "Undo this Quick Dream? Its preferences leave new sessions · not added again",
   "quick_undone": "Undone {when} · its preferences were removed",
@@ -291,6 +307,7 @@
     "outcome": "tool feedback"
   },
   "dream_stopped": {
+    "nothing_new": "Nothing new to learn tonight",
     "practice": "Deep Dream stopped in practice · the model kept failing to answer",
     "reading": "Deep Dream stopped while reading · {detail}",
     "training": "Deep Dream stopped before training · {detail}",
@@ -365,10 +382,10 @@
   "training_example": "about {time} per example",
   "training_unmeasured": "Training window · measured before the first Deep Dream",
   "cloud": {
-    "row": "Learn with a cloud model",
+    "row": "Frontier distillation",
     "whats_sent": "What's sent?",
     "configure": "Configure",
-    "badge": "Cloud learning on",
+    "badge": "Frontier distillation on",
     "badge_title": "Dreams may ask {model} via {provider}; your agent still runs on your own model",
     "signature_on": "Your agent stays on this machine · Dreams use a cloud model",
     "on_line": "{model} · {spent} of {budget} tonight",
@@ -376,10 +393,16 @@
     "cancel": "Cancel",
     "close": "Close",
     "terms": "Provider terms",
-    "setup_title": "Cloud model",
+    "setup_title": "Frontier distillation",
     "provider": "Provider",
     "provider_openrouter": "OpenRouter · recommended",
     "provider_custom": "Another OpenAI-compatible endpoint",
+    "provider_agent": "{name} (your login)",
+    "provider_agent_files": "{name} (your login) · can read files",
+    "model_agent_default": "blank for its default model",
+    "budget_calls": "Calls per night",
+    "agent_accept": "Test or Save accepts these lines for {name}.",
+    "on_line_agent": "{provider} (your login) · {used} of {budget} calls tonight",
     "base_url": "Base URL",
     "model": "Model",
     "model_other": "Other model id…",
@@ -392,8 +415,8 @@
     "testing": "Testing…",
     "save": "Save",
     "turn_on": "Test and turn on",
-    "turned_on": "Cloud learning on · {message}",
-    "turned_off": "Cloud learning off · no more calls",
+    "turned_on": "Frontier distillation on · {message}",
+    "turned_off": "Frontier distillation off · no more calls",
     "saved": "Saved",
     "calls_title": "Calls · night of {night}",
     "calls_none": "No calls yet",
@@ -401,6 +424,9 @@
     "not_sent": "not sent",
     "cost_unknown": "cost unknown",
     "best_effort": "This endpoint reports no prices · the budget is best effort",
+    "budget_list": "This endpoint reports no prices · the budget counts the model's list price",
+    "budget_estimate": "This endpoint reports no prices · the budget counts a cautious estimate ($10 per million tokens sent, $50 per million back), so real spending is likely lower",
+    "cost_estimated": "≈ {spent} (estimated)",
     "signature_off": "Learning stays on this machine",
     "failed": "failed"
   },
@@ -501,6 +527,10 @@
     "habit": "{before}/{of} → {after}/{of}",
     "no_moment": "–",
     "retired": "note retired",
+    "drift": "{strength} drift {drift} ≤ {limit}",
+    "train": "train {time}",
+    "check": "check {time}",
+    "said": "said \"{said}\"",
     "refused": {
       "drift_limit": "{strength} drift {drift} > {limit}",
       "worse": "{strength} worse as served: better {better}, worse {worse}",
@@ -508,5 +538,70 @@
       "not_better": "{strength} not better: better {better}, worse {worse}",
       "other": "{strength} {reason}"
     }
-  }
+  },
+  "lesson_yours": "your words",
+  "lesson_edit": "Edit",
+  "lesson_edit_label": "The lesson, in your words",
+  "lesson_edit_about": "Your words are used in the prompt and in practice from now on · at most {chars} characters",
+  "lesson_save": "Save",
+  "lesson_cancel": "Cancel",
+  "lesson_off": "Turn off",
+  "lesson_off_title": "Leave this lesson out of every Dream until you turn it on again",
+  "lesson_is_off": "off",
+  "lesson_evidence": "from {corrections} in {conversations}",
+  "deep_about": "Practises and trains these lessons; used only if it passes its checks",
+  "deep_starting": "Starting with these lessons · click anywhere here to stop and pick",
+  "deep_start": "Start Deep Dream · {lessons}",
+  "deep_start_none": "Start Deep Dream",
+  "deep_none": "No lessons waiting yet · they appear as your conversations are read",
+  "deep_unread": "{conversations} not read yet",
+  "deep_read_first": "Read them first",
+  "deep_or_without": "or start without them",
+  "deep_pick": "Edit lessons{off}",
+  "deep_off_count": " · {n} off",
+  "deep_pick_done": "Done editing",
+  "deep_auto_start": "Always start with these lessons",
+  "deep_gpus_title": "GPUs",
+  "deep_gpu": "GPU {n} · {name} · {free} GB free",
+  "deep_gpus_one": "Trains on 1 of {chosen}: the model fits on one",
+  "deep_gpus_only": "Trains on this GPU",
+  "deep_gpus_4bit": "Trains on {uses} in 4-bit: the model is too big for them as it is",
+  "deep_gpus_split": "Trains on {uses} of {chosen}, the model split between them",
+  "deep_gpus_unknown": "These GPUs' memory readings are unavailable",
+  "deep_gpus_keep_one": "Keep at least one GPU",
+  "deep_import": "Import previous lessons",
+  "deep_import_about": "{lessons} from {models}, which you used before. Imported, they are trained like this model's own; untick any you don't want.",
+  "deep_from": "From {model}",
+  "deep_import_later": "Not now",
+  "lesson_forgotten": "its conversations were forgotten · not practised",
+  "lesson_already": "already does this · not trained",
+  "lesson_already_n": "already does this in {already} of {scenes} practice scenes · not trained",
+  "check_why": "Why",
+  "check_hide": "Hide",
+  "check_scene": "Practice scene: {request}",
+  "check_without": "Without the lesson",
+  "check_with": "With the lesson",
+  "check_judged": {
+    "same": "The same answer with and without the lesson",
+    "both": "The judge found both answers follow the lesson",
+    "without": "The judge found the answer without the lesson follows it better",
+    "with": "The judge found the answer with the lesson follows it better",
+    "unsure": "The judge could not tell"
+  },
+  "ago": {
+    "now": "just now",
+    "minutes": "{n} min ago",
+    "hour": "1 hour ago",
+    "hours": "{n} hours ago",
+    "day": "yesterday",
+    "days": "{n} days ago"
+  },
+  "source_kinds": {
+    "test": "a failing test",
+    "tool": "a tool error",
+    "outcome": "how the task turned out",
+    "said": "a correction"
+  },
+  "source_unnamed": "a conversation",
+  "sources_more": "and {n} more"
 }

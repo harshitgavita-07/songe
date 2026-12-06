@@ -38,7 +38,8 @@ songe resume
 songe sleep --dry-run         # data counts; does not import Metal or train
 songe sleep                   # learn now; power/data/memory checks still apply
 songe undo                   # load and serve the retained previous version
-songe forget                 # confirm deletion of experience; pauses learning
+songe preferences MODEL      # the preferences in the prompt; --remove N takes one out
+songe forget                 # confirm deletion of experience and preferences; pauses learning
 songe uninstall              # restore configs and remove launchd agent
 songe uninstall --purge       # also remove Songe-created weights and private data
 ```
@@ -79,6 +80,8 @@ uv run ruff check src tests scripts
 node scripts/ui_contract.cjs
 uv run python -m scripts.verify_templates
 uv run python -m scripts.benchmark_proxy
+# What a Deep Dream teaches, counted on unseen scenes (docs/BENCHMARK.md):
+uv run python -m scripts.benchmark_dream --model /path/to/model --output /tmp/bench
 # Requires normal macOS/Metal/LM Studio access:
 uv run python -m scripts.e2e
 ```

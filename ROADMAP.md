@@ -33,11 +33,15 @@ welcome as [issues](https://github.com/sous-labs/songe/issues).
 
 ## Not planned
 
-- Sending your conversations or learned versions anywhere. Learning stays on
-  your machine.
+- Sending your conversations or learned versions anywhere. Training stays on
+  your machine. The one exception is opt-in: with Frontier distillation on
+  (`songe distill on`, off by default), the nightly Dream sends redacted text
+  to a cloud model you choose, within a nightly budget, to write reference
+  answers and judge the check (Codex, if chosen, can also read files; Songe
+  asks you to accept that first).
 - Running your tools or touching your files. Songe reads what already
   happened; any practice it runs happens in an isolated sandbox.
 - A chat interface of its own. Songe works behind the agents you already use.
-- Accounts, telemetry or cloud training.
+- Accounts, telemetry, or training in the cloud.
 
 How it works today: [README](README.md) and [DESIGN.md](DESIGN.md).

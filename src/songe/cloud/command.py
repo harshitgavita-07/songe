@@ -1,8 +1,13 @@
-"""`songe cloud on | off | status | test`.
+"""`songe distill on | off | status | test`: Frontier distillation
+(`songe cloud` and `songe frontier` still work, unlisted).
+
+With --provider claude-code or codex Songe runs that coding-agent CLI with
+the user's own login (cloud/agents.py): no key, a budget in calls per night
+(--budget-calls); Codex also needs --accept-codex-file-access.
 
 `on` asks, in order: accept what is sent, the provider, the model, the key
 (typed without echo, or SONGE_CLOUD_API_KEY) and the nightly budget; then
-it runs the probe and turns cloud learning on only if the probe passes.
+it runs the probe and turns Frontier distillation on only if the probe passes.
 Every question has a flag for scripts; the key never does (flags end up in
 shell history), so scripts give it through SONGE_CLOUD_API_KEY.
 """
@@ -17,7 +22,7 @@ from rich.text import Text
 
 from .. import NAME
 from ..terminal import console, error, facts, result, step
-from . import catalog, keys, ledger, load, summary, update
+from . import agents, catalog, keys, ledger, load, summary, update
 from . import test as run_test
 
 
@@ -32,9 +37,28 @@ def disclaimer(provider):
 
     out = console()
     out.print(Text(CLOUD_DISCLAIMER_TITLE, style="bold"))
-    for line in cloud_disclaimer(catalog.TERMS.get(provider, "")):
+    for line in cloud_disclaimer(catalog.TERMS.get(provider, ""), provider):
         out.print(Text(f"  · {line}"))
     out.print()
+
+
+def codex_warning():
+    from ..wording import CODEX_FILE_ACCESS
+
+    console().print(Text("Codex can read files", style="bold"))
+    console().print(Text(f"  {CODEX_FILE_ACCESS}"))
+    console().print()
+
+
+def accept_codex(args, interactive):
+    """Codex's file access, accepted on its own: True, or False to stop."""
+    codex_warning()
+    if args.accept_codex_file_access:
+        return True
+    if not interactive:
+        raise ValueError("Codex can read files on this machine · accept it with --accept-codex-file-access")
+    answer = input("Let Codex read files on this machine while it answers? (y/N) ")
+    return answer.strip().lower() in {"y", "yes"}
 
 
 def choose_provider(args, current, interactive):
@@ -44,13 +68,19 @@ def choose_provider(args, current, interactive):
         return current.provider
     out = console()
     out.print(Text("Provider"))
+    choices = ["openrouter", "custom"]
     out.print(Text("  1  OpenRouter · recommended, one key for many models"))
     out.print(Text("  2  Another OpenAI-compatible endpoint (base URL)"))
-    default = "2" if current.provider == "custom" else "1"
+    for provider in catalog.AGENT_PROVIDERS:
+        if agents.detect(provider)["found"]:
+            choices.append(provider)
+            note = " · can read files" if provider == "codex" else ""
+            out.print(Text(f"  {len(choices)}  {agents.label(provider)} (your login){note}"))
+    default = str(choices.index(current.provider) + 1) if current.provider in choices else "1"
     while True:
-        answer = ask("Choose 1 or 2", default)
-        if answer in {"1", "2"}:
-            return "openrouter" if answer == "1" else "custom"
+        answer = ask(f"Choose 1 to {len(choices)}", default)
+        if answer.isdigit() and 1 <= int(answer) <= len(choices):
+            return choices[int(answer) - 1]
 
 
 def choose_base_url(args, current, provider, interactive):
@@ -68,7 +98,13 @@ def choose_base_url(args, current, provider, interactive):
 def choose_model(args, current, provider, interactive):
     if args.model:
         return args.model
-    default = current.model or (catalog.RECOMMENDED if provider == "openrouter" else "")
+    if agents.is_agent(provider):
+        # Blank: the CLI's own default model.
+        default = current.model if current.provider == provider else ""
+        return ask(f"Model (blank for {agents.label(provider)}'s default)", default) if interactive else default
+    default = (current.model if current.provider == provider else "") or (
+        catalog.RECOMMENDED if provider == "openrouter" else ""
+    )
     if not interactive:
         if default:
             return default
@@ -128,41 +164,70 @@ def choose_budget(args, current, interactive):
             continue
 
 
+def choose_budget_calls(args, current, provider, interactive):
+    if args.budget_calls is not None:
+        return args.budget_calls
+    # The agent's own default (Codex sends far more per call) unless it is the one set up.
+    default = current.budget_calls if current.provider == provider else catalog.AGENTS[provider]["calls"]
+    if not interactive:
+        return default
+    while True:
+        answer = ask("Calls per night", str(default))
+        if answer.isdigit():
+            return int(answer)
+
+
 def turn_on(args, store):
     interactive = sys.stdin.isatty()
     current = load(store)
-    provider = args.provider or current.provider
+    # The provider first: what is accepted is every line for that provider
+    # (an agent CLI adds its login and plan), shown before the question.
+    provider = choose_provider(args, current, interactive)
     disclaimer(provider)
     if not args.accept_disclaimer:
         if not interactive:
             raise ValueError("Accept what is sent first · --accept-disclaimer")
-        answer = input("Send these moments to the provider you choose during Dreams? (y/N) ")
+        name = "your endpoint" if provider == "custom" else catalog.provider_label(provider)
+        answer = input(f"Send these moments to {name} during Dreams? (y/N) ")
         if answer.strip().lower() not in {"y", "yes"}:
-            result("Nothing changed · cloud learning stays off")
+            result("Nothing changed · Frontier distillation stays off")
             return 0
-    provider = choose_provider(args, current, interactive)
     changes = {
         "accept_disclaimer": True,
         "provider": provider,
-        "base_url": choose_base_url(args, current, provider, interactive),
         "model": choose_model(args, current, provider, interactive),
     }
-    key = choose_key(store, interactive)
-    if key is not None:
-        changes["api_key"] = key
-    changes["budget_usd"] = choose_budget(args, current, interactive)
+    if agents.is_agent(provider):
+        if provider == "codex":
+            try:
+                accepted = accept_codex(args, interactive)
+            except ValueError as exc:
+                error(exc, f"or choose another provider  {NAME} distill on --provider claude-code")
+                return 1
+            if not accepted:
+                result("Nothing changed · Frontier distillation stays off")
+                return 0
+            changes["accept_codex_file_access"] = True
+        changes["budget_calls"] = choose_budget_calls(args, current, provider, interactive)
+    else:
+        changes["base_url"] = choose_base_url(args, current, provider, interactive)
+        key = choose_key(store, interactive)
+        if key is not None:
+            changes["api_key"] = key
+        changes["budget_usd"] = choose_budget(args, current, interactive)
     changes["enabled"] = True
+    shown = changes["model"] or catalog.provider_label(provider)
     try:
-        with step(f"Testing {changes['model']}", "Test passed"):
+        with step(f"Testing {shown}", "Test passed"):
             settings, found = update(store, changes)
     except ValueError as exc:
-        error(exc, f"try again  {NAME} cloud on · details  {NAME} cloud status")
+        error(exc, f"try again  {NAME} distill on · details  {NAME} distill status")
         return 1
-    result(f"Cloud learning on · {settings.model} via {settings.provider_label} · {found.message}")
+    result(f"Frontier distillation on · {settings.model or 'default model'} via {settings.provider_label} · {found.message}")
     facts([
-        ("Budget", f"${settings.budget_usd:.2f} a night"),
-        ("Calls", f"listed in each Dream's record · {NAME} cloud status"),
-        ("Stop", f"{NAME} cloud off"),
+        ("Budget", f"{settings.budget_calls} calls a night" if settings.agent else f"${settings.budget_usd:.2f} a night"),
+        ("Calls", f"listed in each Dream's record · {NAME} distill status"),
+        ("Stop", f"{NAME} distill off"),
     ])
     return 0
 
@@ -179,14 +244,24 @@ def show(store):
     ]
     if data["off_reason"]:
         rows.append(("Turned off", data["off_reason"]))
-    if data["model"]:
-        rows.append(("Model", f"{data['model']} via {data['provider_label']}"))
-        if data["provider"] == "custom":
-            rows.append(("Base URL", data["base_url"]))
-    rows.append(("Key", f"{key['tail']} · {key['source']}" if key["set"] else "not set"))
-    rows.append(("Budget", f"{money(data['budget_usd'])} a night"))
-    spent = money(tonight["usd"]) if tonight["cost_known"] else "cost unknown (budget best effort)"
-    rows.append(("Tonight", f"{tonight['calls']} calls · {spent}"))
+    if settings.agent:
+        rows.append(("Provider", f"{data['provider_label']} · your login"))
+        rows.append(("Model", data["model"] or "the CLI's default"))
+        rows.append(("Budget", f"{settings.budget_calls} calls a night"))
+        rows.append(("Tonight", f"{tonight['calls_counted']} of {settings.budget_calls} calls"
+                     f" · {tonight['tokens']:,} tokens on your plan"))
+        if data["limited"]:
+            rows.append(("Stopped", data["limited"]))
+    else:
+        if data["model"]:
+            rows.append(("Model", f"{data['model']} via {data['provider_label']}"))
+            if data["provider"] == "custom":
+                rows.append(("Base URL", data["base_url"]))
+        rows.append(("Key", f"{key['tail']} · {key['source']}" if key["set"] else "not set"))
+        rows.append(("Budget", f"{money(data['budget_usd'])} a night"))
+        spent = (("≈ " + money(tonight["usd"]) + " (estimated)") if tonight.get("estimated") else money(tonight["usd"])
+                 ) if tonight["cost_known"] else "cost unknown"
+        rows.append(("Tonight", f"{tonight['calls']} calls · {spent}"))
     if settings.context_window:
         rows.append(("Context", context_size(settings.context_window)))
     if data["last_test"]:
@@ -194,6 +269,9 @@ def show(store):
         when = time.strftime("%Y-%m-%d %H:%M", time.localtime(test.get("at", 0)))
         rows.append(("Last test", f"{'passed' if test.get('ok') else 'failed'} · {test.get('message')} · {when}"))
     facts(rows)
+    if settings.provider == "codex":
+        console().print()
+        codex_warning()
     night = ledger.latest_night(store)
     recent = ledger.calls(store, night=night, limit=20) if night else []
     if recent:
@@ -203,6 +281,10 @@ def show(store):
             when = time.strftime("%H:%M", time.localtime(call["at"]))
             state = "ok" if call["ok"] else (call["error"] or "failed")
             cost = money(call["cost_usd"]) if call["sent"] else "not sent"
+            if call["sent"] and call["cost_source"] in ("list", "estimate"):
+                cost = "≈ " + cost
+            if call["sent"] and call["cost_source"] == "subscription":
+                cost = f"{(call['prompt_tokens'] or 0) + (call['completion_tokens'] or 0):,} tokens"
             console().print(
                 Text(f"  {when}  {call['purpose']:<8} {call['model']}  {call['sent_chars']} chars  {cost}  {state}")
             )
@@ -219,7 +301,7 @@ def main(args, store):
             from . import forget_key
 
             forget_key(store)
-        result("Cloud learning off · no more calls" + (" · key removed" if args.forget_key else ""))
+        result("Frontier distillation off · no more calls" + (" · key removed" if args.forget_key else ""))
         return 0
     if action == "test":
         with step("Testing the cloud model", "Test finished"):
@@ -227,6 +309,6 @@ def main(args, store):
         if found.ok:
             result(found.message)
             return 0
-        error(found.message, f"change it  {NAME} cloud on")
+        error(found.message, f"change it  {NAME} distill on")
         return 1
     return show(store)

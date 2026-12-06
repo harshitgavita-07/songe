@@ -100,6 +100,30 @@ class LessonPins:
         return text
 
 
+# A chat the user does not want learned (a throwaway question, something
+# private) is answered as usual and never recorded: the request carries
+# X-Songe-Learn: off, or, from a client that cannot set headers, its system
+# prompt or one of its messages says #nolearn (every later request of the
+# chat resends it).
+LEARN_HEADER = "x-songe-learn"
+LEARN_OFF = {"off", "no", "false", "0"}
+NO_LEARN = "#nolearn"
+
+
+def learn_off(request_headers, body):
+    if request_headers.get(LEARN_HEADER, "").strip().lower() in LEARN_OFF:
+        return True
+    for message in (body or {}).get("messages") or []:
+        if not isinstance(message, dict) or message.get("role") not in ("system", "developer", "user"):
+            continue
+        content = message.get("content")
+        parts = content if isinstance(content, list) else [content]
+        texts = (p.get("text") if isinstance(p, dict) else p for p in parts)
+        if any(isinstance(t, str) and NO_LEARN in t for t in texts):
+            return True
+    return False
+
+
 def with_lessons(messages, text):
     """messages with the lessons at the end of the system message."""
     messages = list(messages)
@@ -682,16 +706,17 @@ def create_app(config=None, store=None, client=None, scheduler=None):
                         # An odd server body is never allowed to break the
                         # agent's stream; it is recorded as incomplete.
                         complete = False
-                    queue_record(
-                        request.url.path,
-                        original,
-                        response,
-                        upstream.status_code,
-                        complete and not overflow,
-                        binding,
-                        started,
-                        capture_bytes=len(body) + len(captured),
-                    )
+                    if not learn_off(request.headers, original):
+                        queue_record(
+                            request.url.path,
+                            original,
+                            response,
+                            upstream.status_code,
+                            complete and not overflow,
+                            binding,
+                            started,
+                            capture_bytes=len(body) + len(captured),
+                        )
 
         result = StreamingResponse(
             stream(),

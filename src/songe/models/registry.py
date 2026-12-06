@@ -5,6 +5,7 @@ conversion/calibration, never by an architecture or parameter-count heuristic.
 """
 
 import json
+import logging
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -36,6 +37,8 @@ MODEL_FIELDS = {
 }
 
 LEARNING_LEVELS = ("off", "new", "all")
+
+logger = logging.getLogger(__name__)
 
 
 def decode(row):
@@ -86,11 +89,14 @@ def model_config_with_keys(config, store, model):
         raise ValueError(f"Unknown model: {model}")
     saved = row["config"]
     overrides = {key: value for key, value in saved.items() if key in MODEL_FIELDS}
-    return (
-        replace(config, **overrides, model_key=row["id"]),
-        frozenset(overrides),
-        saved.keys() - MODEL_FIELDS,
-    )
+    resolved = replace(config, **overrides, model_key=row["id"])
+    # The GPUs the user chose for this model's Deep Dreams (set_gpus).
+    chosen = store.scoped(row["id"]).get("gpus")
+    if chosen is not None:
+        resolved = replace(
+            resolved, torch_options={**resolved.torch_options, "gpus": chosen}
+        )
+    return (resolved, frozenset(overrides), saved.keys() - MODEL_FIELDS)
 
 
 def save_config(config, store):
@@ -197,6 +203,24 @@ def auto_dream(store, row):
     return True if value is None else bool(value)
 
 
+def set_gpus(store, model, gpus):
+    """The GPUs this model's Deep Dreams may use: "all" (the default) or a
+    list of GPU UUIDs. It trains on as few of them as hold the model
+    (memory.gpus_needed)."""
+    row = find(store, model)
+    if not row:
+        raise ValueError(f"Unknown model: {model}")
+    if gpus != "all" and not (
+        isinstance(gpus, list)
+        and gpus
+        and all(isinstance(g, str) and g.strip() for g in gpus)
+    ):
+        raise ValueError('gpus: "all" or a nonempty list of GPU ids')
+    store.scoped(row["id"]).set("gpus", None if gpus == "all" else list(dict.fromkeys(gpus)))
+    mark_chosen(store, row["id"])
+    return find(store, row["id"])
+
+
 def set_auto_dream(store, model, on):
     """Turn auto-dream on or off. Turning it on makes a library model learn
     from new conversations (what it learns from is Songe's decision: new
@@ -258,7 +282,10 @@ def migrate(config, store):
                 "pending",
                 "calibration paused · memory · retry when idle",
             )
-    if not config.model or entries(store):
+    if entries(store):
+        adopt_configured(config, store)
+        return
+    if not config.model:
         return
     model = (
         config.model_ref.get("serving_id")
@@ -266,6 +293,113 @@ def migrate(config, store):
         or config.public_model
     )
     register(config, store, model, legacy=True)
+
+
+def same_weights(a, b):
+    if not a or not b:
+        return False
+    try:
+        return Path(a).resolve() == Path(b).resolve()
+    except (OSError, ValueError):
+        return a == b
+
+
+def weights_of(row):
+    saved = row["config"]
+    return (saved.get("model_ref") or {}).get("path") or saved.get("model") or ""
+
+
+def names_weights(row, config):
+    """Whether a row and config.toml name the same weights, either by the
+    discovered file (model_ref.path) or the trained base (model): an older
+    install's row may know only one of the two."""
+    saved = row["config"]
+    ours = {(saved.get("model_ref") or {}).get("path"), saved.get("model")}
+    theirs = {(config.model_ref or {}).get("path"), config.model}
+    return any(same_weights(a, b) for a in ours for b in theirs)
+
+
+def configured(config, store):
+    """The registered model config.toml names (its model_ref, else model).
+
+    Normally the primary learner; after a hand edit of config.toml it is the
+    model the edit names, which the owned server must start with."""
+    serving_id = (config.model_ref or {}).get("serving_id")
+    rows = entries(store)
+    return next(
+        (row["id"] for row in rows if names_weights(row, config)),
+        None,
+    ) or next(
+        (row["id"] for row in rows if serving_id and row["id"] == serving_id),
+        None,
+    )
+
+
+def adopt_configured(config, store):
+    """config.toml names the installation's model: a model it names that the
+    registry does not know with its weights becomes a learner of its own.
+
+    Live: a store made for Qwen3-4B, its config.toml then edited to name
+    Qwen3-1.7B. The edited model was only registered as a name without
+    weights (unsupported, forwarding only), so the owned mlx-lm server
+    started the 4B again and every request for the 1.7B went to the unused
+    server_source_url (502). The earlier model keeps its row, versions and
+    undo; the primary learner is never rebound (its data is stored under
+    the primary key, so rebinding would hand the 4B's history to the 1.7B).
+    """
+    from . import ModelRef
+
+    values = config.model_ref or {}
+    serving_id, path = values.get("serving_id"), values.get("path")
+    if not serving_id or not path:
+        return None
+    if any(names_weights(row, config) for row in entries(store)):
+        return None
+    row = find(store, serving_id)
+    if row and row["id"] == store.get("primary_model"):
+        return None  # Its weights are its own; init alone binds them.
+    if row and row["config"].get("model_ref"):
+        logger.warning(
+            "configured_model_conflict %s is registered with other weights"
+            " · keep config.toml's model_ref or run songe init --model",
+            serving_id,
+        )
+        return None
+    if not Path(path).exists():
+        logger.warning(
+            "configured_model_missing config.toml names %s, which is not on"
+            " this machine · fix model_ref.path or run songe init --model",
+            path,
+        )
+        return None
+    ref = ModelRef(
+        values.get("upstream") or config.upstream,
+        serving_id,
+        values.get("format", "unknown"),
+        Path(path),
+        values.get("architecture", ""),
+    )
+    row = register(config, store, serving_id, ref)
+    if config.public_model:
+        # The edited name belongs to the edited model (agents ask for it);
+        # an earlier model holding it gets the name of its own weights.
+        for other in entries(store):
+            if other["id"] != row["id"] and other["config"].get("public_model") == config.public_model:
+                taken = {r["config"].get("public_model") for r in entries(store)}
+                alias = public_name(weights_of(other) or other["id"])
+                if alias in taken:
+                    alias += f"-{digest(other['id'])[:8]}"
+                moved = model_config(config, store, other["id"])
+                moved.public_model = alias
+                save_config(moved, store)
+        selected = model_config(config, store, row["id"])
+        selected.public_model = config.public_model
+        save_config(selected, store)
+    if row["support"] != "unsupported":
+        set_learning(store, row["id"], "new")
+    mark_chosen(store, row["id"])
+    logger.info("adopted_configured_model %s", serving_id)
+    return find(store, row["id"])
 
 
 def register(config, store, model, ref=None, *, legacy=False):

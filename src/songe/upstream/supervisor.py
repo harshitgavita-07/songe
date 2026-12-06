@@ -44,6 +44,24 @@ def provision_endpoint(config):
     config.server_owned = True
 
 
+def llama_cpp_server(command):
+    """llama-server, or llama.cpp's single `llama` binary running `llama serve`
+    (alias `server`), which is all its own installer puts on PATH."""
+    name = Path(command[0]).name.lower() if command else ""
+    return name in {"llama-server", "llama-server.exe"} or (
+        name in {"llama", "llama.exe"} and command[1:2] in (["serve"], ["server"])
+    )
+
+
+def llama_cpp_command():
+    """How to start llama.cpp's server when the user's command is unknown."""
+    if found := shutil.which("llama-server"):
+        return [found]
+    if found := shutil.which("llama"):
+        return [found, "serve"]
+    return ["llama-server"]
+
+
 def listening_server(config):
     """Identify the exact local server process, never a process by name alone."""
     import psutil
@@ -55,7 +73,7 @@ def listening_server(config):
         try:
             command = process.info["cmdline"] or []
             allowed = bool(command) and (
-                Path(command[0]).name.lower() in {"llama-server", "llama-server.exe"}
+                llama_cpp_server(command)
                 if config.upstream == "llamacpp"
                 else ("mlx_lm" in command or "mlx_lm.server" in command)
                 if config.upstream == "mlx"
@@ -167,15 +185,19 @@ class LlamaServer:
             raise RuntimeError(
                 "The upstream port belongs to a user process. Stop it or select a separate endpoint before Songe starts its own server"
             )
-        command = self.config.server_command or [
-            shutil.which("llama-server") or "llama-server"
-        ]
+        command = self.config.server_command or llama_cpp_command()
         # Retain the user's runtime arguments, replacing the binding and LoRA
         # slots that this supervisor owns. No shell or arbitrary code executes.
         argv, index = [command[0]], 1
+        # -hf names the user's model by repo; Songe's --model must win.
         options = {
             "-m",
             "--model",
+            "-hf",
+            "-hfr",
+            "--hf-repo",
+            "-hff",
+            "--hf-file",
             "--alias",
             "-a",
             "--host",

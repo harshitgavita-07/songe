@@ -565,3 +565,61 @@ def test_a_new_chat_with_an_earlier_opening_gets_the_current_lessons(monkeypatch
     assert pins.block_for(learner, opening, "session-1") == "Use uv.\nSign with Sam."
     lessons.append("Use metric.")
     assert pins.block_for(learner, opening, "session-1") == "Use uv.\nSign with Sam."
+
+
+ANSWER = {"choices": [{"index": 0, "finish_reason": "stop",
+                       "message": {"role": "assistant", "content": "Use git stash."}}]}
+
+
+async def posted_twice(config, store, throwaway, headers=None):
+    """A throwaway chat, then an ordinary one: both are answered; what is
+    recorded comes back."""
+    seen = []
+
+    async def handler(request):
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, stream=Chunks([json.dumps(ANSWER).encode()]),
+                              headers={"content-type": "application/json"})
+
+    app, upstream = await pair(config, store, handler)
+    kept = {"model": "songe/test", "messages": [{"role": "user", "content": "how do I undo my last commit"}]}
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://127.0.0.1") as client,
+    ):
+        for payload, sent in ((throwaway, headers or {}), (kept, {})):
+            response = await client.post("/v1/chat/completions", json=payload, headers=sent)
+            assert response.json() == ANSWER
+    await upstream.aclose()
+    assert len(seen) == 2
+    return [e["request"]["messages"] for e in store.exchanges()]
+
+
+@pytest.mark.parametrize("value", ["off", "OFF", " no "])
+async def test_a_request_with_learn_off_is_answered_and_not_recorded(config, store, value):
+    throwaway = {"model": "songe/test", "messages": [{"role": "user", "content": "my bank pin is 4921, is that safe"}]}
+    recorded = await posted_twice(config, store, throwaway, {"X-Songe-Learn": value})
+    assert recorded == [[{"role": "user", "content": "how do I undo my last commit"}]]
+
+
+@pytest.mark.parametrize("messages", [
+    # Open WebUI or LM Studio: the chat's own system prompt.
+    [{"role": "system", "content": "You are helpful. #nolearn"},
+     {"role": "user", "content": "my bank pin is 4921, is that safe"}],
+    # Typed in the chat, in a client that sends content as parts; every later
+    # request of the chat resends it.
+    [{"role": "user", "content": [{"type": "text", "text": "#nolearn my bank pin is 4921, is that safe"}]},
+     {"role": "assistant", "content": "Don't share it."},
+     {"role": "user", "content": "ok what about 1234"}],
+])
+async def test_a_chat_marked_nolearn_is_answered_and_not_recorded(config, store, messages):
+    recorded = await posted_twice(config, store, {"model": "songe/test", "messages": messages})
+    assert recorded == [[{"role": "user", "content": "how do I undo my last commit"}]]
+
+
+async def test_learn_on_or_a_marker_in_a_tool_result_still_records(config, store):
+    throwaway = {"model": "songe/test", "messages": [
+        {"role": "user", "content": "grep the readme"},
+        {"role": "tool", "tool_call_id": "c1", "content": "README.md: start a chat with #nolearn"}]}
+    recorded = await posted_twice(config, store, throwaway, {"X-Songe-Learn": "on"})
+    assert len(recorded) == 2

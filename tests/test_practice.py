@@ -63,7 +63,7 @@ def test_a_scene_is_framed_on_the_logged_request_and_kept(store):
     # The read result is computed from the scene's files, in the tool's format.
     assert rest[2]["content"].startswith("Read file /work/invoice-calc/tax.py")
     assert rest[-1]["role"] == "tool" and "1 failed" in rest[-1]["content"]
-    assert row["teacher_note"].startswith("Note from an earlier, different task")
+    assert row["teacher_note"].startswith("The user expects this in all their work:")
     # The prompt carries the lesson and a short summary, never the session.
     assert "Check which file the failing test covers" in writer.prompts[0]
     assert "fix the failing test" not in writer.prompts[0]
@@ -155,7 +155,7 @@ def test_scenes_are_written_up_to_the_target_and_go_with_their_signal(store):
     assert [r["variant"] for r in rows] == [1, 2]
     assert len(practice.wanted(store, 3)) == 1  # one more variant wanted
     counts = practice.counts(store)
-    assert counts == {"written": 2, "kept": 2, "dropped": 0, "dropped_by": {}}
+    assert counts == {"written": 2, "kept": 2, "dropped": 0, "dropped_by": {}, "sfd": 0, "sfd_by": {}}
     # The session is read again and its signal is gone: so are its scenes.
     session = rows[0]["signal"]["session"]
     with store.connect() as db:
@@ -327,7 +327,7 @@ def test_a_plain_chat_practises_new_messages_of_the_same_kind(store, monkeypatch
     # The forced choice between two lessons is not asked: a scene that does
     # not state its lesson gave the model nothing to pick it by.
     assert "matters" not in writer.asked and all(r["checks"]["matters"] is None for r in rows)
-    assert all(r["teacher_note"].endswith("Lesson: Use uv to install packages, not pip.") for r in rows)
+    assert all(r["teacher_note"].endswith("\nUse uv to install packages, not pip.") for r in rows)
     # A logged system prompt opens each new conversation too.
     with_system = {"messages": [{"role": "system", "content": "Be brief."}] + CHAT_REQUEST["messages"]}
     rows = chat_written(store, monkeypatch, ChatWriter(), request=with_system)
@@ -346,7 +346,7 @@ def test_a_plain_scene_is_kept_when_its_note_changes_the_answer(store, monkeypat
     # Two answers per scene: the scene alone, then with its note as an aside.
     alone, noted = writer.replied[:2]
     assert alone == rows[0]["messages"]
-    assert noted[:-1] == rows[0]["messages"] and "Lesson: Use uv to install" in noted[-1]["content"]
+    assert noted[:-1] == rows[0]["messages"] and "\nUse uv to install" in noted[-1]["content"]
     # The judge reads the user's own words, each pair in both orders.
     judged = [p for p, name in zip(writer.prompts, writer.asked, strict=True) if name == "changes"]
     assert len(judged) == 6 and all("I use uv, not pip." in p for p in judged)
@@ -575,3 +575,35 @@ def test_a_scene_s_dotfiles_keep_their_names():
     assert space.find_lines(".env") == "./.env"
     assert space.find_lines("./.github/*/*.yml") == "./.github/workflows/ci.yml"
 
+
+
+def test_a_scene_calls_the_agents_own_tools_with_json_arguments():
+    """A mail agent has list_inbox and archive, not read or shell: its scenes
+    call those, their arguments written as one JSON object."""
+    from songe.practice.frame import build
+
+    tools = [{"type": "function", "function": {"name": "archive", "parameters": {
+        "type": "object", "properties": {"id": {"type": "string"}, "folder": {"type": "string"}},
+        "required": ["id", "folder"]}}}]
+    step = {"say": "", "tool": "archive", "args": {"path": "", "json": '{"id": "t7", "folder": "@receipts"}'},
+            "output": "Archived t7 to @receipts"}
+    scene = {"request": "Sort the remittance mails.", "steps": [step],
+             "moment": {"kind": "user_message", "agent_said": "Done.", "user_message": "And the other one?"}}
+    messages, problems, _ = build(scene, {"system": "", "tools": tools, "workdir": "/tmp/work/mail"})
+    assert problems == []
+    call = messages[1]["tool_calls"][0]["function"]
+    assert call["name"] == "archive" and json.loads(call["arguments"]) == {"id": "t7", "folder": "@receipts"}
+    assert messages[2]["content"] == "Archived t7 to @receipts"
+    step["args"]["json"] = "not json"
+    assert any("not a JSON object" in p for p in build(scene, {"system": "", "tools": tools, "workdir": "/w"})[1])
+
+
+def test_an_agent_without_file_tools_is_told_its_scenes_use_its_own():
+    from songe.practice.prompts import tools_section
+
+    mail = [{"type": "function", "function": {"name": n, "parameters": {"properties": {"id": {}}}}}
+            for n in ("list_inbox", "read_email", "archive")]
+    said = tools_section(mail, mail)
+    assert "no file or shell tools" in said and "- archive(id)" in said
+    coding = [{"type": "function", "function": {"name": "bash"}}]
+    assert "no file or shell tools" not in tools_section(coding, coding)

@@ -12,6 +12,13 @@ says why). The feedback-aware teacher's preference does not break a tie:
 training pulls the candidate towards that preference, so it would count
 the training itself as a win.
 
+With cloud learning on (songe.cloud), the cloud model the user chose is
+asked the same question and decides (on a coding-agent CLI, many answers
+in one call: cloud_verdicts); the local judge is still asked and its
+outcome kept beside it, so the record shows how often they disagree. When
+the cloud model can't be asked (offline, budget, unreadable reply) the local
+judge decides and the record says why.
+
 The same answers are also written at a few moments the lessons are not
 about (unrelated, acts_differently): how often the candidate acts
 differently there is kept in the record and decides nothing.
@@ -23,11 +30,13 @@ diagnostic: it scored the original model's text, not the candidate's.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 
 from ..quick import differs, identical, verdict_of, visible
 from .examples import answer
+from .gate import JUDGED
 from .prompts import paired_prompts, render
 
 ANSWER_TOKENS = 384   # each version's answer: long enough for a tool call
@@ -181,15 +190,166 @@ def does(backend, step, answer):
     """Whether this answer, on its own, does what the user's feedback at this
     moment asks: True, False, or None when the judge's reply cannot be read.
     Asked of the original base weights (no self-preference)."""
-    request, guide = request_of(step) or "(not shown)", guide_of(step) or "(none)"
-    with backend.base():
-        text = ask(backend, DOES.format(request=request, guide=guide, answer=shown(answer)))
+    text = ask_local(backend, prompt_for(step, answer))
     found = verdict(text)
     if found is None:
         # Live: about 4 of 14 replies could not be read; what they say.
         logger.info("judge_unreadable %s: %r", step["id"], (text or "")[:200])
         return None
     return found
+
+
+def prompt_for(step, answer):
+    request, guide = request_of(step) or "(not shown)", guide_of(step) or "(none)"
+    return DOES.format(request=request, guide=guide, answer=shown(answer))
+
+
+def ask_local(backend, prompt):
+    with backend.base():
+        return ask(backend, prompt)
+
+
+FIELDS = JUDGED  # what a judged row carries into the gate and the Dream's record
+CLOUD_TOKENS = 1024  # room for a reasoning model to think before its verdict
+
+
+def cloud_judge(store):
+    """Whether this Dream's judge is the cloud model: on and usable now, or
+    the reason it is not (None when cloud learning is simply off)."""
+    from .. import cloud
+
+    if store is None or not cloud.load(store).enabled:
+        return False, None
+    state = cloud.available(store)
+    return bool(state), (None if state else state.reason)
+
+
+def does_in_cloud(store, step, answer):
+    """The cloud model's verdict on the same question (redacted, budgeted and
+    logged by songe.cloud): True, False, None when unreadable; raises
+    cloud.Unavailable when it can't be asked (the local judge decides)."""
+    from .. import cloud
+
+    reply = cloud.complete(store, [{"role": "user", "content": prompt_for(step, answer)}],
+                           purpose="judge", max_tokens=CLOUD_TOKENS)
+    found = verdict(reply.text)
+    if found is None:
+        logger.info("cloud_judge_unreadable %s: %r", step["id"], (reply.text or "")[:200])
+    return found
+
+
+# A coding-agent CLI (Claude Code, Codex) pays per call, not per token: Codex
+# sends about 22k tokens of its own instructions with every call (live,
+# 2026-11-30: 22 one-verdict calls, 496k tokens of the user's plan), Claude
+# Code about 800. So there the Dream's answers are asked BATCH at a time;
+# an API provider is billed per token and keeps one answer per call.
+BATCH = 12             # answers per call, at most
+BATCH_CHARS = 36_000   # about 12k tokens of items: BATCH of the longest (~2.8k chars each)
+
+DOES_MANY = """Below are separate items. Each is what a user asked a coding agent, the user's feedback on an earlier answer of that kind (or a lesson), and one answer by the agent. The items are unrelated to each other: judge each one on its own, never by comparing it with another item.
+
+For each item: does this answer do what the feedback asks? Judge only that, not whether the answer is long, complete or helpful.
+
+{items}
+
+Reply with a JSON list, one entry per item: [{{"id": 1, "follows": "yes"}}, {{"id": 2, "follows": "no"}}, ...]. Every id, "yes" or "no" only."""
+
+ITEM = """### Item {id}
+Request:
+{request}
+
+Feedback (or lesson):
+{guide}
+
+Answer:
+{answer}"""
+
+
+def batched(store):
+    """Whether this Dream's cloud judge answers many items in one call: an
+    agent CLI provider that may be asked now."""
+    from .. import cloud
+
+    use, _ = cloud_judge(store)
+    return bool(use) and cloud.load(store).agent
+
+
+def item_for(n, step, answer):
+    request, guide = request_of(step) or "(not shown)", guide_of(step) or "(none)"
+    return ITEM.format(id=n, request=request, guide=guide, answer=shown(answer))
+
+
+def verdicts(text, count):
+    """{item id: True | False} from a batched reply; an id missing, said
+    twice differently, or neither yes nor no is left out (unreadable)."""
+    found = {}
+    for obj in re.finditer(r"\{[^{}]*\}", visible(text or "")):
+        body = obj.group(0)
+        n = re.search(r'"id"\s*:\s*"?\s*(\d+)', body)
+        said_ = re.search(r'"follows"\s*:\s*"\s*(yes|no)\s*"', body, re.I)
+        if not n or not said_ or not 1 <= int(n.group(1)) <= count:
+            continue
+        found.setdefault(int(n.group(1)), set()).add(said_.group(1).lower() == "yes")
+    return {n: v.pop() for n, v in found.items() if len(v) == 1}
+
+
+def cloud_verdicts(store, asks):
+    """The cloud model's verdicts on many (step, answer) pairs in one call:
+    [True | False | None] in the same order (None: that item unreadable).
+    Each answer is still judged on its own, never against another. Raises
+    cloud.Unavailable when it can't be asked."""
+    from .. import cloud
+
+    items = "\n\n".join(item_for(n, step, answer) for n, (step, answer) in enumerate(asks, 1))
+    reply = cloud.complete(store, [{"role": "user", "content": DOES_MANY.format(items=items)}],
+                           purpose="judge", max_tokens=CLOUD_TOKENS + 32 * len(asks))
+    got = verdicts(reply.text, len(asks))
+    if len(got) < len(asks):
+        logger.info("cloud_judge_unreadable %d of %d: %r", len(asks) - len(got), len(asks), (reply.text or "")[:200])
+    return [got.get(n) for n in range(1, len(asks) + 1)]
+
+
+def asked_up_front(store, steps, before, after):
+    """{moment id: (verdict on the answer in use, on the candidate's), or
+    the reason the cloud model couldn't be asked} for these moments, asked
+    in batches (BATCH answers, BATCH_CHARS at most); {} when the cloud judge
+    is not a coding-agent CLI (outcome asks one answer per call itself).
+
+    Order: every moment's first answer, then every moment's second, the side
+    alternating by moment (in use, candidate, in use, ...). A moment's two
+    answers are then as far apart as the list allows (never side by side
+    with two moments or more, in separate calls with BATCH or more), and a
+    position says nothing about which version wrote it: nothing invites
+    comparing the pair."""
+    from .. import cloud
+
+    if store is None or not batched(store):
+        return {}
+    steps = [s for s in steps if not identical(before[s["id"]], after[s["id"]])]
+    first = [(s, i % 2) for i, s in enumerate(steps)]
+    order = first + [(s, 1 - side) for s, side in first]
+    calls, size = [], BATCH_CHARS
+    for s, side in order:
+        answer = (before, after)[side][s["id"]]
+        length = len(item_for(0, s, answer))
+        if not calls or len(calls[-1]) >= BATCH or size + length > BATCH_CHARS:
+            calls.append([])
+            size = 0
+        calls[-1].append((s, side, answer))
+        size += length
+    got = {}
+    for batch in calls:
+        try:
+            found = cloud_verdicts(store, [(s, answer) for s, _, answer in batch])
+        except cloud.Unavailable as exc:
+            found = [exc] * len(batch)
+        for (s, side, _), value in zip(batch, found, strict=True):
+            got.setdefault(s["id"], [None, None])[side] = value
+    out = {}
+    for sid, (was, now) in got.items():
+        failed = next((v for v in (was, now) if isinstance(v, cloud.Unavailable)), None)
+        out[sid] = failed.reason if failed else (was, now)
+    return out
 
 
 def verdict(text):
@@ -203,7 +363,7 @@ def verdict(text):
     return found.group(1).lower() == "yes" if found else None
 
 
-def outcome(backend, step, before, after):
+def outcome(backend, step, before, after, store=None, asked=None, ask=None):
     """win / loss / tie for the candidate at this moment, and why.
 
     Each answer is judged on its own against the user's feedback: a win when
@@ -213,10 +373,47 @@ def outcome(backend, step, before, after):
     4B judge gave a verdict on two of three pairs that differed in anything,
     a fenced command against the bare one, a sentence against the bare date,
     in either direction: a candidate no check of the eight test habits
-    found worse at any of 24 moments was refused as better on 3, worse on 8."""
+    found worse at any of 24 moments was refused as better on 3, worse on 8.
+
+    With cloud learning on (store given), the cloud model is asked the same
+    question about each answer and decides; the local judge is still asked,
+    and its outcome kept beside it (how often they disagree is in the
+    record). A cloud reply that can't be read or a cloud model that can't be
+    asked leaves the decision to the local judge, with the reason kept.
+    asked: the cloud verdicts already asked in a batch (asked_up_front), or
+    the reason they couldn't be; None asks here, one answer per call, with
+    ask(step, answer) when the caller keeps verdicts (judge: one per
+    question a Dream). Returns (outcome, by) without a store, (outcome, by,
+    info) with one."""
     if identical(before, after):
-        return "tie", "same"
+        return ("tie", "same") if store is None else ("tie", "same", {})
     was, now = does(backend, step, before), does(backend, step, after)
+    local = decided(was, now)
+    if store is None:
+        return local
+    if isinstance(asked, str):
+        return (*local, {"judge": "local", "cloud_unavailable": asked})
+    if asked is not None:
+        # Paid for already: used even if that batch spent the night's last call.
+        cloud_was, cloud_now = asked
+    else:
+        use, why = cloud_judge(store)
+        if not use:
+            return (*local, {"judge": "local"} | ({"cloud_unavailable": why} if why else {}))
+        from .. import cloud
+
+        ask = ask or (lambda s, a: does_in_cloud(store, s, a))
+        try:
+            cloud_was, cloud_now = ask(step, before), ask(step, after)
+        except cloud.Unavailable as exc:
+            return (*local, {"judge": "local", "cloud_unavailable": exc.reason})
+    if cloud_was is None or cloud_now is None:
+        return (*local, {"judge": "local", "cloud_unavailable": "a cloud verdict couldn't be read"})
+    return (*decided(cloud_was, cloud_now), {"judge": "cloud", "local": local[0]})
+
+
+def decided(was, now):
+    """win / loss / tie from the two answers' verdicts."""
     if was is None or now is None:
         return "tie", "unclear"
     if now and not was:
@@ -226,16 +423,45 @@ def outcome(backend, step, before, after):
     return "tie", "both" if now else "neither"
 
 
-def judge(backend, journal, steps, before, after, name, check):
-    """[{id, conversation, outcome, by}] for every moment, resumable."""
+def judge(backend, journal, steps, before, after, name, check, store=None):
+    """[{id, conversation, outcome, by, judge?, local?, cloud_unavailable?}]
+    for every moment, resumable (a cloud verdict is paid for once). On a
+    coding-agent CLI the moments not judged yet are asked up front, many
+    answers a call (asked_up_front), and each moment's outcome then uses
+    its own two verdicts. Asked one answer a call, the answer in use is the
+    same at every strength: its cloud verdict is asked once a Dream, not
+    once per strength (live: 6 of 22 judge calls of a night repeated a
+    question already answered)."""
+    def key(sid):
+        return f"judged-{name}-verdict-{sid}"
+
+    def ask_once(step, answer):
+        found = hashlib.sha256(prompt_for(step, answer).encode("utf-8")).hexdigest()[:20]
+        return journal.unit(f"judged-cloud-{found}", lambda: does_in_cloud(store, step, answer))
+
+    asked = {}
+    if store is not None and batched(store):
+        from ..steps import digest
+
+        pending = [s for s in steps if journal.load(key(s["id"]), None) is None]
+        if pending:
+            # Kept too, under these moments: a Dream stopped before every
+            # outcome was written does not pay for these calls again.
+            asked = journal.unit(
+                f"judged-{name}-cloud-{digest(' '.join(s['id'] for s in steps))[:16]}",
+                lambda: asked_up_front(store, pending, before, after),
+            )
     rows = []
     for step in steps:
         check()
         result = journal.unit(
-            f"judged-{name}-verdict-{step['id']}",
-            lambda step=step: list(outcome(backend, step, before[step["id"]], after[step["id"]])),
+            key(step["id"]),
+            lambda step=step: list(outcome(backend, step, before[step["id"]], after[step["id"]], store,
+                                           asked.get(step["id"]), ask_once)),
         )
-        rows.append({"id": step["id"], "conversation": step["conversation"], "outcome": result[0], "by": result[1]})
+        info = result[2] if len(result) > 2 else {}
+        rows.append({"id": step["id"], "conversation": step["conversation"], "outcome": result[0],
+                     "by": result[1], **info})
     return rows
 
 
@@ -370,5 +596,17 @@ def examples(steps, before, after, rows, limit=3):
 
 def summary(rows):
     count = {k: sum(r["outcome"] == k for r in rows) for k in ("win", "loss", "tie")}
-    return {"count": count["win"], "worse": count["loss"], "same": count["tie"],
-            "checked": len(rows), "available": len(rows)}
+    out = {"count": count["win"], "worse": count["loss"], "same": count["tie"],
+           "checked": len(rows), "available": len(rows)}
+    judged = [r for r in rows if r.get("judge")]
+    if any(r["judge"] == "cloud" or r.get("cloud_unavailable") for r in judged):
+        # Learn with a cloud model: who decided, how often the local judge
+        # would have decided otherwise, and why the cloud model wasn't asked.
+        cloud = [r for r in judged if r["judge"] == "cloud"]
+        out["judges"] = {
+            "cloud": len(cloud),
+            "local": len(judged) - len(cloud),
+            "disagreed": sum(r.get("local") != r["outcome"] for r in cloud),
+            "cloud_unavailable": next((r["cloud_unavailable"] for r in judged if r.get("cloud_unavailable")), None),
+        }
+    return out

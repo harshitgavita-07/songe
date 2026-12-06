@@ -11,6 +11,7 @@ import json
 import re
 import time
 
+from ..redact import redact_secrets_value
 from ..steps import digest
 from . import timeline
 from .client import Stopped
@@ -227,7 +228,10 @@ def save(store, session, revision, found, items, project=None):
             "DELETE FROM signals WHERE model_id=? AND session=?",
             (store.model_id, session),
         )
-        for s in found:
+        for i, s in enumerate(found):
+            # A key or password quoted in a lesson is never kept: notes,
+            # practice and its checks are all written from these.
+            s = found[i] = redact_secrets_value(s)
             steps = s.get("responsible_steps") or s.get("evidence_steps") or []
             s["exchanges"] = {
                 str(n): exchange_of.get(n) for n in steps if exchange_of.get(n) is not None

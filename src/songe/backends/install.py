@@ -77,6 +77,26 @@ def accelerator_check(kind):
     )
 
 
+def missing_torch(root, kinds):
+    """The NVIDIA or AMD GPU kind ("cuda", "rocm") that Songe's own Python
+    cannot train on, or None. The service runs from the private runtime init
+    installs when there is one, else from this installation."""
+    kind = next((k for k in ("cuda", "rocm") if k in kinds), None)
+    if kind is None:
+        return None
+    if not (root / "runtime").exists():
+        return None if stack_ready(kind) else kind
+    try:
+        result = subprocess.run(
+            [str(runtime_python(root)), "-c", accelerator_check(kind)],
+            capture_output=True,
+            timeout=120,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return kind
+    return None if result.returncode == 0 else kind
+
+
 def cuda_driver_version():
     """(major, minor) from the CUDA driver library itself, or None."""
     import ctypes

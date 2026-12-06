@@ -121,7 +121,9 @@ def train(backend, pool, anchors, work, progress):
         if is_torch:
             state = backend.torch.load(
                 generation / "optimizer.pt",
-                map_location=backend.device,
+                # Split layers: each state moves to its parameter's GPU
+                # in load_state_dict; read to host first, not all to one.
+                map_location="cpu" if getattr(backend, "split", False) else backend.device,
                 weights_only=True,
             )
             optimizer.load_state_dict(state["optimizer"])

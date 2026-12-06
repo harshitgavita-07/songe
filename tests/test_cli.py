@@ -219,6 +219,102 @@ def test_doctor_checks_the_users_server_not_the_owned_one(
     assert upstreams.endswith("1 models at http://127.0.0.1:8080/v1")
 
 
+@pytest.mark.parametrize("kind,gpu", [("cuda", "NVIDIA"), ("rocm", "AMD")])
+def test_doctor_warns_a_gpu_without_pytorch(tmp_path, monkeypatch, capsys, kind, gpu):
+    """Outside review on Linux: an NVIDIA box installed without torch said
+    nothing in doctor, and never learned."""
+    import httpx
+
+    from songe import cli
+    from songe.backends import install
+
+    def down(*args, **kwargs):
+        raise httpx.ConnectError("stopped")
+
+    monkeypatch.setattr(httpx.Client, "get", down)
+    monkeypatch.setattr(cli, "measured_hardware", lambda: ("linux", 1, 1, f"{kind} fixture"))
+    monkeypatch.setattr(cli, "accelerator_kinds", lambda: {kind})
+    monkeypatch.setattr(install, "stack_ready", lambda k: False)
+    root = tmp_path / "data"
+    assert main(["--data-dir", str(root), "doctor"]) == 1
+    lines = capsys.readouterr().out.splitlines()
+    assert lines[2] == (
+        f"Training: {gpu} GPU found, PyTorch missing, so nothing learns"
+        " · fix: songe init (downloads the training runtime)"
+    )
+    # Installed: no line.
+    monkeypatch.setattr(install, "stack_ready", lambda k: True)
+    main(["--data-dir", str(root), "doctor"])
+    assert "PyTorch missing" not in capsys.readouterr().out
+    # The service runs from the private runtime init installed: that one counts.
+    runtime = root / "runtime"
+    runtime.mkdir(parents=True)
+    monkeypatch.setattr(install, "stack_ready", lambda k: False)
+    python = str(install.runtime_python(root))
+    real, ran, code = install.subprocess.run, [], [0]
+
+    def run(command, *args, **kwargs):
+        if command[0] != python:
+            return real(command, *args, **kwargs)
+        ran.append(command)
+        return SimpleNamespace(returncode=code[0])
+
+    monkeypatch.setattr(install.subprocess, "run", run)
+    main(["--data-dir", str(root), "doctor"])
+    assert "PyTorch missing" not in capsys.readouterr().out
+    assert ran == [[python, "-c", install.accelerator_check(kind)]]
+    code[0] = 1
+    main(["--data-dir", str(root), "doctor"])
+    assert "PyTorch missing" in capsys.readouterr().out
+    # A CPU-only machine or a Mac needs no PyTorch for this.
+    for kinds in (set(), {"cpu"}, {"metal"}):
+        monkeypatch.setattr(cli, "accelerator_kinds", lambda kinds=kinds: kinds)
+        main(["--data-dir", str(root), "doctor"])
+        assert "Training:" not in capsys.readouterr().out
+
+
+def test_doctor_warns_when_llama_server_is_missing(tmp_path, monkeypatch, capsys):
+    """Outside review on Linux: llama.cpp chosen, llama-server not installed,
+    every request answered 502 and doctor did not say why."""
+    import httpx
+
+    from songe import cli
+
+    def down(*args, **kwargs):
+        raise httpx.ConnectError("stopped")
+
+    monkeypatch.setattr(httpx.Client, "get", down)
+    monkeypatch.setattr(cli, "measured_hardware", lambda: ("linux", 1, 1, "cpu"))
+    monkeypatch.setattr(cli, "accelerator_kinds", lambda: {"cpu"})
+    found = {}
+    monkeypatch.setattr(cli.shutil, "which", lambda name: found.get(name))
+    root = tmp_path / "data"
+    config = Config(
+        upstream="llamacpp",
+        upstream_url="http://127.0.0.1:41001/v1",
+        server_source_url="http://127.0.0.1:41002/v1",
+        server_command=["llama-server", "-m", "model.gguf"],
+        server_owned=True,
+    )
+    config.save(root)
+
+    def warned():
+        main(["--data-dir", str(root), "doctor"])
+        return any(
+            line.startswith("llama-server: not found, so every request fails · install llama.cpp")
+            for line in capsys.readouterr().out.splitlines()
+        )
+
+    assert warned()
+    found["llama-server"] = "/usr/local/bin/llama-server"
+    assert not warned()
+    # Another model server: llama-server is not needed.
+    found.clear()
+    config.upstream = "ollama"
+    config.save(root)
+    assert not warned()
+
+
 def test_sleep_says_what_the_request_waits_for(tmp_path, monkeypatch, capsys):
     """Live #66: "Learning requested", then nothing for minutes, no word why."""
     from songe import cli
@@ -257,6 +353,44 @@ def test_cli_controls_use_local_api(tmp_path, monkeypatch):
         ("sleep_now", {}),
         ("forget", {"confirm": True}),
     ]
+
+
+def test_preferences_are_listed_and_removed_one_at_a_time_from_the_terminal(
+    config, store, monkeypatch, capsys
+):
+    """Removing one preference was only on the page; the terminal could not
+    even list them (songe undo and forget are terminal-only ways back)."""
+    from songe import cli, quick
+    from songe.models import registry
+
+    registry.register(config, store, "publisher/Model-A")
+    texts = ["Answer in British English.", "Keep commit subjects under 60 characters."]
+    lessons = [
+        {"id": f"l{n}", "text": text, "count": 1, "added_at": 0, "signals": []}
+        for n, text in enumerate(texts, 1)
+    ]
+    store.scoped("publisher/Model-A").set(
+        quick.KEY, {"version": 1, "updated_at": 0, "lessons": lessons, "removed": []}
+    )
+    args = ["--data-dir", str(store.root)]
+    assert main(args + ["preferences"]) == 0
+    out = capsys.readouterr().out.splitlines()
+    assert out[:3] == [
+        "Model-A · 2 preferences",
+        "   1  Answer in British English.",
+        "   2  Keep commit subjects under 60 characters.",
+    ]
+    asked = []
+    monkeypatch.setattr(
+        cli.LocalClient, "control", lambda self, action, **kw: asked.append((action, kw))
+    )
+    assert main(args + ["preferences", "Model-A", "--remove", "2"]) == 0
+    assert asked == [("remove_lesson", {"model": "publisher/Model-A", "id": "l2"})]
+    assert capsys.readouterr().out == (
+        "✓ Preference removed · new sessions no longer get it\n"
+    )
+    assert main(args + ["preferences", "Model-A", "--remove", "3"]) == 1
+    assert "--remove 1..2" in capsys.readouterr().err and len(asked) == 1
 
 
 def test_tui_command_is_lazy_and_does_not_initialize_store(tmp_path, monkeypatch):

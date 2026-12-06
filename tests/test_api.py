@@ -262,6 +262,13 @@ def test_offline_controls_and_unconfirmed_forget(config, store, monkeypatch):
         store.swap(f"night-{i}", None if i == 1 else "night-1")
     local.control("undo")
     assert store.version()["id"] == "night-1"
+    # One preference out of the prompt, with the service stopped too.
+    from songe import quick
+
+    lesson = {"id": "l1", "text": "Answer in British English.", "count": 1, "signals": []}
+    store.set(quick.KEY, {"version": 1, "updated_at": 0, "lessons": [lesson], "removed": []})
+    assert local.control("remove_lesson", id="l1")["ok"] is True
+    assert quick.active(store) == []
 
 
 def test_client_live_uses_contract_endpoints(config, store, monkeypatch):

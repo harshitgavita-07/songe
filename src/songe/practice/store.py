@@ -20,9 +20,11 @@ import time
 from ..reading import timeline
 from ..reading.client import Stopped
 from ..reading.views import shorten_paths
+from ..redact import redact_secrets_value
 from . import prompts as P
 from .checks import check
-from .frame import build, frame_from_request
+from .frame import build_path, build_scene, frame_from_request, walked
+from .walk import walk
 
 logger = logging.getLogger(__name__)
 
@@ -31,6 +33,7 @@ logger = logging.getLogger(__name__)
 # scenes in a row stop the run.
 RETRY_WAITS = (10, 30)
 FAILED_IN_A_ROW = 3
+TOOLS_SHOWN = 24  # tools a scene writer is shown, at most
 AT_ONCE = 8  # scenes of one plain-chat lesson answered at the same time
 
 
@@ -72,11 +75,11 @@ def clusters(signals, have=None):
     return out
 
 
-def lesson_signals(store):
-    """The signals Deep Dream practises: those of LESSON_TYPES with the
-    evidence a note needs, and no others (quick.admitted, one bar for both).
-    A lesson that does not fit the prompt (one kind of task) is practised
-    all the same."""
+def lesson_pool(store):
+    """The signals Deep Dream may practise, as read: those of LESSON_TYPES
+    with the evidence a note needs, and no others (quick.admitted, one bar
+    for both). A lesson that does not fit the prompt (one kind of task) is
+    practised all the same."""
     from ..quick import admitted, evidenced
     from ..reading.store import signals
 
@@ -85,6 +88,19 @@ def lesson_signals(store):
         s for s in signals(store, types=LESSON_TYPES)
         if s.get("lesson") and s.get("exchanges") and s["id"] in allowed
     ]
+
+
+def lesson_signals(store, *, with_off=False):
+    """The signals Deep Dream practises (lesson_pool) with the user's choices
+    (lessons.grouped): a lesson's wording is the user's when they edited it,
+    and a lesson the user turned off is left out (with_off: kept)."""
+    from .. import inherit, lessons
+
+    # An imported lesson this model already follows (inherit.check_imported)
+    # is not practised either, while it is only the other model's.
+    known = inherit.already_known(store)
+    return [s for group, off in lessons.grouped(store, lesson_pool(store))
+            if (with_off or not off) and not all(m["id"] in known for m in group) for s in group]
 
 
 def cluster_of(store):
@@ -138,13 +154,26 @@ def counts(store):
             "SELECT kept, \"drop\", COUNT(*) FROM practice WHERE model_id=? GROUP BY kept, \"drop\"",
             (store.model_id,),
         ).fetchall()
+        # Kept scenes with a cloud model's reference in the teacher's note
+        # (practice/sfd), by version; a reference not added, by why.
+        sfd = dict(db.execute(
+            "SELECT COALESCE(json_extract(payload,'$.sfd.dropped'), json_extract(payload,'$.sfd.version')),"
+            " COUNT(*) FROM practice"
+            " WHERE model_id=? AND kept=1 AND json_extract(payload,'$.sfd.version') IS NOT NULL"
+            " GROUP BY 1",
+            (store.model_id,),
+        ).fetchall())
     written = sum(n for _, _, n in rows)
     kept = sum(n for k, _, n in rows if k)
     dropped_by = {d: n for k, d, n in rows if not k and d}
-    return {"written": written, "kept": kept, "dropped": written - kept, "dropped_by": dropped_by}
+    return {"written": written, "kept": kept, "dropped": written - kept, "dropped_by": dropped_by,
+            "sfd": sum(n for k, n in sfd.items() if k in ("handoff", "rewrite")), "sfd_by": sfd}
 
 
 def save(store, row):
+    # A key or password from the conversation a scene was framed on (its
+    # system prompt, the message it copies the kind of) is never trained on.
+    row = redact_secrets_value(row)
     with store.connect() as db:
         db.execute(
             "INSERT OR REPLACE INTO practice(id,model_id,signal_id,payload,kept,\"drop\",created) VALUES (?,?,?,?,?,?,?)",
@@ -186,9 +215,9 @@ def project_name(scene):
 async def write_one(store, reader, signal, variant, request, items, lessons, workdir):
     # Stable across runs (str hash() is salted per process).
     topic = P.TOPICS[(int(signal["id"][:8], 16) + variant) % len(P.TOPICS)]
-    tools = [
-        t for t in request.get("tools") or [] if t.get("function", {}).get("name") in P.DREAM_TOOLS
-    ]
+    # Every tool the agent has: a mail agent's scenes call its mail tools
+    # (persona run: 19 of 21 scenes called read or shell, which it lacks).
+    tools = (request.get("tools") or [])[:TOOLS_SHOWN]
     prompt = P.DREAM.format(
         lesson=signal["lesson"],
         instance=timeline.clip(shorten_paths(signal.get("instance") or "", workdir), 600),
@@ -197,7 +226,7 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         tools=P.tools_section(request.get("tools"), tools),
         examples=json.dumps(P.TEMPLATE),
     )
-    scene = await reader.ask(prompt, P.DREAM_SCHEMA, "dream", temperature=0.8, max_tokens=4000)
+    scene = await reader.ask(prompt, P.scene_schema(request.get("tools"), tools), "dream", temperature=0.8, max_tokens=4000)
     row = {
         "id": f"{signal['id']}#v{variant}",
         "signal_id": signal["id"],
@@ -211,8 +240,20 @@ async def write_one(store, reader, signal, variant, request, items, lessons, wor
         row["problems"] = [scene["error"]]
     else:
         frame = frame_from_request(request, project_name(scene))
-        messages, problems, files = build(scene, frame)
-        row.update(messages=messages, tools=frame["tools"], problems=problems, final_files=files)
+        if frame["tools"] and scene.get("right_steps"):
+            # The teacher walks the scene to the step its lesson is about;
+            # its steps on the way are context for that step (practice/walk).
+            messages, problems, ws = build_scene(scene, frame)
+            later, actions, end = (
+                await walk(reader, scene, P.teacher_note(signal), frame, messages, ws)
+                if not problems else ([], [], "not built")
+            )
+            row.update(messages=messages, tools=frame["tools"], problems=problems, final_files=ws.files,
+                       walk={"end": end, "actions": actions}, **walked(later))
+        else:
+            messages, problems, files, later = build_path(scene, frame)
+            row.update(messages=messages, tools=frame["tools"], problems=problems, final_files=files,
+                       **walked(later))
     row["checks"], row["drop"], row["why"] = await check(row, signal, items, reader, lessons)
     return row
 
@@ -336,9 +377,17 @@ async def scene_row(store, reader, signal, v, request, items, lessons, workdir, 
 async def write(store, reader, per_signal, *, limit=None):
     """Write missing scenes until done or the user returns. Returns how many
     scenes were written (kept or not)."""
+    from .. import lessons
     from ..reading.extract import workdir_of
     from ..reading.store import signals
+    from . import sfd
 
+    # Scenes of a lesson the user reworded during a Deep Dream go now.
+    await asyncio.to_thread(lessons.flush_rewrites, store)
+    # Cloud learning on: kept agent scenes get a reference answer in the
+    # teacher's note (practice/sfd); off for the rest once the cloud is not
+    # available (budget spent, key refused).
+    cloud_state = {"on": await asyncio.to_thread(sfd.enabled, store)}
     todo = await asyncio.to_thread(wanted, store, per_signal)
     lessons = [(s["session"], s["lesson"]) for s in await asyncio.to_thread(signals, store) if s.get("lesson")]
     done = 0
@@ -396,6 +445,9 @@ async def write(store, reader, per_signal, *, limit=None):
                     last = error
                 else:
                     failed = 0
+                    if (cloud_state["on"] and row.get("drop") is None and row.get("tools")
+                            and (row.get("scene") or {}).get("right_steps")):
+                        await sfd.attach(store, reader, row, signal["lesson"], cloud_state)
                     await asyncio.to_thread(save, store, row)
                     done += 1
             if stopped:

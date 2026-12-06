@@ -33,6 +33,13 @@ from .terminal import (
     step,
 )
 from .upgrade import catch_up
+from .wording import (
+    FORGET_CONFIRM,
+    FORGET_DONE,
+    FORGET_HELP,
+    PREFERENCES_HELP,
+    UNDO_HELP,
+)
 
 PROVIDER = NAME
 
@@ -49,6 +56,9 @@ class ArgumentParser(argparse.ArgumentParser):
     def error(self, message):
         error(message, f"usage  {NAME} --help")
         raise SystemExit(2)
+
+
+HIDDEN_ALIASES = ("cloud", "frontier")  # earlier names of `songe distill`
 
 
 def parser():
@@ -83,9 +93,12 @@ def parser():
     commands.add_parser("doctor", help="Check this installation")
     commands.add_parser("tui", help="Terminal dashboard")
     commands.add_parser("serve", help="Run the service (started automatically)")
-    undo = commands.add_parser("undo", help="Return a model to its previous version")
+    undo = commands.add_parser("undo", help=UNDO_HELP)
     undo.add_argument("model", nargs="?")
     undo.add_argument("--version")
+    preferences = commands.add_parser("preferences", help=PREFERENCES_HELP)
+    preferences.add_argument("model", nargs="?")
+    preferences.add_argument("--remove", type=int, metavar="N")
     current_status = commands.add_parser("status", help="What Songe is doing")
     current_status.add_argument(
         "--training",
@@ -109,15 +122,24 @@ def parser():
     ):
         commands.add_parser(name, help=text)
     cloud = commands.add_parser(
-        "cloud", help="Learn with a cloud model (optional) · on|off|status|test"
+        "distill",
+        help="Frontier distillation: Dreams learn with a cloud model (optional) · on|off|status|test",
     )
     cloud.add_argument(
         "action", nargs="?", default="status", choices=("on", "off", "status", "test")
     )
-    cloud.add_argument("--provider", choices=("openrouter", "custom"))
+    cloud.add_argument("--provider", choices=("openrouter", "custom", "claude-code", "codex"))
     cloud.add_argument("--base-url", help="Custom OpenAI-compatible endpoint")
     cloud.add_argument("--model", help="Model id at the provider")
     cloud.add_argument("--budget", type=float, help="Nightly budget in USD")
+    cloud.add_argument(
+        "--budget-calls", type=int, help="claude-code, codex: calls per night (your plan)"
+    )
+    cloud.add_argument(
+        "--accept-codex-file-access",
+        action="store_true",
+        help="codex: accept that it can read files on this machine (scripts)",
+    )
     cloud.add_argument(
         "--accept-disclaimer",
         action="store_true",
@@ -129,9 +151,7 @@ def parser():
     sleep = commands.add_parser("sleep", help="Learn now instead of waiting")
     sleep.add_argument("--now", action="store_true")
     sleep.add_argument("--dry-run", action="store_true")
-    forget = commands.add_parser(
-        "forget", help="Delete recorded conversations (learned versions stay)"
-    )
+    forget = commands.add_parser("forget", help=FORGET_HELP)
     forget.add_argument("--yes", action="store_true")
     uninstall = commands.add_parser(
         "uninstall", help="Remove Songe and restore agent settings"
@@ -139,6 +159,10 @@ def parser():
     uninstall.add_argument("--purge", action="store_true")
     uninstall.add_argument("--yes", action="store_true")
     uninstall.add_argument("--launchd-target", type=Path, help=argparse.SUPPRESS)
+    # Earlier names of `distill`, kept working but not shown in --help.
+    commands.metavar = "{" + ",".join(commands.choices) + "}"
+    for alias in HIDDEN_ALIASES:
+        commands._name_parser_map[alias] = cloud
     return p
 
 
@@ -583,14 +607,18 @@ def initialize(args, root):
             ref, config.artifact_kind, platform, root
         )
     if config.upstream in {"llamacpp", "vllm", "mlx"} and not commands:
-        from .upstream.supervisor import listening_server, provision_endpoint
+        from .upstream.supervisor import (
+            listening_server,
+            llama_cpp_command,
+            provision_endpoint,
+        )
 
         if not config.server_owned:
             server = listening_server(config) if config.upstream != "mlx" else None
             if server:
                 config.server_command = server.cmdline()
             if config.upstream == "llamacpp" and not config.server_command:
-                config.server_command = [shutil.which("llama-server") or "llama-server"]
+                config.server_command = llama_cpp_command()
             provision_endpoint(config)
     v2 = False
     if shutil.which("opencode"):
@@ -1127,18 +1155,18 @@ def main(argv=None):
                     if waiting
                     else f"Learning requested · {NAME} status"
                 )
-        elif command == "cloud":
+        elif command in ("distill", *HIDDEN_ALIASES):
             if not (root / "config.toml").exists():
                 raise ValueError(f"Uninitialized · {NAME} init")
             from .cloud.command import main as cloud_main
 
             return cloud_main(args, Store(private_dir(root)))
         elif command == "forget":
-            if confirm("Delete experience and examples?", args.yes):
+            if confirm(FORGET_CONFIRM, args.yes):
                 local.control("forget", confirm=True)
-                result(
-                    f"Conversations deleted · learning paused · {NAME} resume to continue"
-                )
+                result(f"{FORGET_DONE} · {NAME} resume to continue")
+        elif command == "preferences":
+            print_preferences(local, root, args.model, args.remove)
         elif command == "uninstall":
             from . import agents, launchd
 
@@ -1255,6 +1283,40 @@ def main(argv=None):
     return 0
 
 
+def print_preferences(local, root, model, remove):
+    """The preferences new sessions get, per model, numbered; with remove,
+    that one leaves the prompt (and is not added again)."""
+    from rich.text import Text
+
+    from . import quick
+    from .api import ReadOnlyStore
+    from .models.library import model_name
+    from .models.registry import entries, resolve
+    from .wording import PREFERENCE_REMOVED, preference_lines
+
+    store = ReadOnlyStore(root)
+    models = [resolve(store, model)] if model else [r["id"] for r in entries(store)]
+    if remove is not None:
+        if len(models) != 1:
+            raise UsageError(f"{NAME} preferences <model> --remove N")
+        lessons = quick.active(store.scoped(models[0]))
+        if not lessons:
+            raise ValueError(f"No preferences · {model_name(models[0])}")
+        if not 1 <= remove <= len(lessons):
+            raise UsageError(
+                f"{NAME} preferences {model_name(models[0])} --remove 1..{len(lessons)}"
+            )
+        local.control("remove_lesson", model=models[0], id=lessons[remove - 1]["id"])
+        result(PREFERENCE_REMOVED)
+        return
+    output = console()
+    for key in models:
+        for line in preference_lines(model_name(key), quick.active(store.scoped(key))):
+            output.print(Text(line))
+    if any(quick.active(store.scoped(key)) for key in models):
+        output.print(Text(f"remove  {NAME} preferences <model> --remove N", style="dim"))
+
+
 def print_models(models, *, data=None):
     models_table(models, data=data)
 
@@ -1287,6 +1349,20 @@ def print_training_status(root, model):
         config.public_model if config.model_key or config.model else None,
         ((key, setting["value"], setting["source"]) for key, setting in settings.items()),
         ignored,
+    )
+
+
+def accelerator_kinds():
+    from .platform import current
+
+    return {a.kind for a in current().accelerators()}
+
+
+def llama_server_missing(config):
+    """A llama.cpp setup whose llama-server binary is nowhere to be found."""
+    binary = (config.server_command or ["llama-server"])[0]
+    return config.upstream == "llamacpp" and not (
+        shutil.which(binary) or Path(binary).is_file()
     )
 
 
@@ -1347,6 +1423,8 @@ def last_errors(root):
 
 def doctor(config, root, local):
     from . import agents
+    from .backends import install as dependencies
+    from .wording import LLAMA_SERVER_MISSING, torch_missing_line
 
     problems = []
     try:
@@ -1367,6 +1445,19 @@ def doctor(config, root, local):
         )
     )
     print(f"Accelerator: {accelerator}")
+    try:
+        missing = dependencies.missing_torch(root, accelerator_kinds())
+    except (OSError, ValueError, KeyError, subprocess.SubprocessError):
+        missing = None
+    if missing:
+        print(torch_missing_line(missing))
+        problems.append("training runtime")
+    from .backends.quantized import slow_kernels
+    from .wording import slow_kernels_line
+
+    slow = slow_kernels(config.model) if config.model else []
+    if slow:
+        print(slow_kernels_line(slow))
     print(
         f"Memory: {available / 1e9:.1f} of {total / 1e9:.1f} GB free"
         if available is not None and total is not None
@@ -1395,6 +1486,11 @@ def doctor(config, root, local):
         + (f" ({', '.join(tools)})" if tools else "")
         + f"; {endpoint}"
     )
+    # Songe starts llama-server itself, or the user's server is down: without
+    # the binary every request fails (502).
+    if llama_server_missing(config) and (config.server_owned or "upstream" in problems):
+        print(LLAMA_SERVER_MISSING)
+        problems.append("llama-server")
     configured, invalid = [], []
     try:
         for kind, path in agents.targets():

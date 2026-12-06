@@ -4,8 +4,7 @@ scripts/dream/generate.py, v4: lesson plus a short summary of the original,
 never its step-by-step source, which the model copied).
 """
 
-
-from ..reading.timeline import clip
+import copy
 
 TOPICS = [
     "a todo-list command-line tool", "an invoice calculator", "a weather data importer",
@@ -17,11 +16,11 @@ TOPICS = [
 DISTANCE = {
     "task": "of the same kind as the original, but in a different project with different file names, function names and values. It must not be the same task.",
     "kind": "of the same kind of task as the original (the same kind of game, the same kind of code change), in a different project with different names and values.",
-    "always": "of any kind of coding work where the lesson still applies, in a different project. If it fits, set it in {topic}.",
+    "always": "of any kind of work this agent does where the lesson still applies, in a different project. If it fits, set it in {topic}.",
 }
 
 # The arguments the dreamed steps may use, as plain named fields; empty ones are dropped.
-ARG_FIELDS = ["path", "pattern", "command", "code", "content"]
+ARG_FIELDS = ["path", "pattern", "command", "code", "content", "json"]
 DREAM_TOOLS = ["read", "grep", "glob", "write", "shell", "execute"]
 
 STEP = {"type": "object", "properties": {
@@ -32,14 +31,16 @@ STEP = {"type": "object", "properties": {
     "output": {"type": "string"},
 }, "required": ["say", "tool", "args", "output"]}
 
-# The model commits to the decision point first (the mistake and the moment
-# just before it), then writes the lead-up. Properties are generated in this
-# order. Code ends every dream on that moment.
+# The model commits to the decision point first (the mistake, the right
+# steps and the moment just before them), then writes the lead-up.
+# Properties are generated in this order. Code ends every dream on that
+# moment; the right steps are the actions trained from there.
 DREAM_SCHEMA = {
     "type": "object",
     "properties": {
         "mistake": {"type": "string"},
         "right_action": {"type": "string"},
+        "right_steps": {"type": "array", "items": STEP},
         "moment": {"type": "object", "properties": {
             "kind": {"type": "string", "enum": ["tool_result", "user_message"]},
             "step": STEP,
@@ -52,7 +53,7 @@ DREAM_SCHEMA = {
         "request": {"type": "string"},
         "steps": {"type": "array", "items": STEP},
     },
-    "required": ["mistake", "right_action", "moment", "project", "files", "request", "steps"],
+    "required": ["mistake", "right_action", "right_steps", "moment", "project", "files", "request", "steps"],
 }
 
 
@@ -65,8 +66,11 @@ EMPTY_STEP = {"say": "", "tool": "", "args": _args(), "output": ""}
 # Format only. Concrete worked examples were copied: with a "port 8000 in
 # use" example, 25 of 38 dreams were that example whatever the lesson.
 TEMPLATE = {
-    "mistake": "<the next action an agent without the lesson would likely take>",
-    "right_action": "<the next action that follows the lesson>",
+    "mistake": "<what an agent without the lesson would do at the step the lesson is about>",
+    "right_action": "<that step done the way the lesson says, in one sentence>",
+    "right_steps": [{"say": "<...>", "tool": "<tool name>", "args": _args(command="<...>"),
+                     "output": "<what was printed, for shell or execute>"},
+                    {"say": "<...>", "tool": "<tool name>", "args": _args(command="<...>"), "output": ""}],
     "moment": {"kind": "tool_result",
                "step": {"say": "<short sentence or empty>", "tool": "<tool name>",
                         "args": _args(path="<...>", command="<...>"), "output": "<what was printed, for shell or execute>"},
@@ -77,7 +81,7 @@ TEMPLATE = {
     "steps": [{"say": "<...>", "tool": "<tool name>", "args": _args(path="<...>"), "output": ""}],
 }
 
-DREAM = """You write practice situations for a coding agent.
+DREAM = """You write practice situations for an AI agent.
 
 The agent learned this lesson:
 {lesson}
@@ -87,20 +91,21 @@ What happened originally, in short (do not copy it; invent a new situation):
 
 Write one NEW situation {distance} This is variant {variant}; make it different from other variants.
 
-Work backwards from the moment that matters:
-- mistake: the next action an agent that does NOT know the lesson would likely take. It must be possible as the very next action.
-- right_action: the next action if it follows the lesson.
-- moment: what the agent sees right before choosing. Either
+Work backwards from the step the lesson is about: the action whose result the lesson governs (the commit message itself, the file as written, the final reply), not a check or a look around before it.
+- mistake: what an agent that does NOT know the lesson would do at that step.
+- right_action: that step done the way the lesson says, in one sentence.
+- right_steps: the agent's actions from the moment on if it follows the lesson, 1 to 3 steps, ending with that step. Include a step only if doing it right needs it; preparation the lesson does not ask for (reading files, checking settings, looking at the log or the diff) belongs in the lead-up steps instead, so the first right step is as close to that step as possible. The last right step must show the lesson applied (the actual commit command with its message, the write with the file's content); if it is the agent's reply to the user, leave its tool empty and put the reply in say.
+- moment: what the agent sees right before the first right step. Either
   kind "tool_result": step is the tool call the agent just made, and its output is what makes the choice come up (a test result, an error, a game's answer, a file it just wrote), or
   kind "user_message": agent_said is what the agent just told the user and user_message is the user's reply that makes the choice come up.
   Leave the fields of the other kind empty.
 Then the lead-up:
 - project: a short folder name (lowercase-with-dashes)
 - files: the files that exist at the start, path relative to the project and full content, each under 40 lines
-- request: the user's first message, in their own words
+- request: the user's first message, in their own words. It must ask for the step the lesson is about (to commit, to write the README, to report back), so taking that step is what the user wants; never a step they did not ask for
 - steps: 0 to 3 steps the agent took before the moment.
-A step has say (one short sentence, or empty), tool (read, grep, glob, write, shell or execute; the agent's own name for one of these, such as bash for shell, works too), args (path for read, write, grep and glob; pattern for grep and glob; command for shell; code for execute; content for write, the whole new file; leave unused fields empty), and output (only for shell and execute: exactly what was printed; empty for the other tools, whose results are computed from the files). To change a file, use write.
-The files and steps must lead to the moment. Never mention the lesson in the files, request or steps. Do not reuse the original's file names, function names, values or wording.
+A step (in steps and right_steps) has say (one short sentence, or empty), tool (read, grep, glob, write, shell or execute; the agent's own name for one of these, such as bash for shell, works too; or one of the agent's other tools listed below), args (path for read, write, grep and glob; pattern for grep and glob; command for shell; code for execute; content for write, the whole new file; for the agent's other tools, json: all their arguments as one JSON object; leave unused fields empty), and output (for shell, execute and the agent's other tools: exactly what they returned; empty for read, write, grep and glob, whose results are computed from the files). To change a file, use write.
+The files and steps must lead to the moment, and each right step's output to the next. Never mention the lesson in the files, request or steps. Do not reuse the original's file names, function names, values or wording.
 
 {tools}
 
@@ -111,14 +116,20 @@ Answer with JSON only."""
 
 
 def teacher_note(signal):
-    """What the teacher sees: framed so it is at worst irrelevant on a dream."""
-    return ("Note from an earlier, different task (it may not apply here).\n"
-            f"Feedback the agent got then: {clip(signal.get('text') or '', 400)}\n"
-            f"Lesson: {signal['lesson']}")
+    """What the teacher sees: the lesson as the user's standing expectation.
+
+    It was framed as at worst irrelevant ("Note from an earlier, different
+    task (it may not apply here)", then the feedback quoted, then the
+    lesson), and the teacher checked whether it applied before acting: at a
+    commit scene's commit step it committed 1 time in 10 (git status, git
+    log, git config first); framed as the user's expectation, 5 in 10, each
+    commit right (frontier lessontest, Qwen3.8-27B, 2026-11-28). A scene is
+    written for its lesson, so the lesson applies there."""
+    return f"The user expects this in all their work:\n{signal['lesson']}"
 
 
 # A client that sends no tools (a plain chat): the scene is a conversation.
-NO_TOOLS = """The agent has no tools: it can only answer in text. Leave files and steps empty, and use a moment of kind "user_message": agent_said is the agent's previous answer and user_message the user's next question, where the lesson matters. mistake and right_action are answers, not tool calls."""
+NO_TOOLS = """The agent has no tools: it can only answer in text. Leave files, steps and right_steps empty, and use a moment of kind "user_message": agent_said is the agent's previous answer and user_message the user's next question, where the lesson matters. mistake and right_action are answers, not tool calls."""
 
 
 # A plain chat's practice: new messages of the same kind as the one the user
@@ -188,8 +199,39 @@ def tools_section(request_tools, tools):
     scene can use, or, for a client that sends none, that there are none."""
     if not request_tools:
         return NO_TOOLS
+    names = {str(t.get("function", {}).get("name", "")).lower() for t in request_tools}
+    if not names & FILE_TOOLS:
+        # A mail or calendar agent: its scenes called read and shell, which
+        # it lacks, and did not build (persona run: 19 of 21 scenes).
+        return ("The agent has no file or shell tools: every step calls one of these, its arguments"
+                " in args.json, its output what the tool returned:\n" + tool_lines(tools))
     return "The agent's tools (it also has others):\n" + tool_lines(tools)
 
+
+# Names of file and shell tools a scene's generic steps map to (frame.py).
+FILE_TOOLS = {
+    "read", "grep", "glob", "write", "edit", "shell", "execute", "bash", "terminal", "view",
+    "read_file", "write_file", "create_file", "run_shell_command", "run_command", "execute_command",
+}
+
+
+
+def scene_schema(request_tools, tools):
+    """A service agent has exactly its listed tools, not the generic file
+    tools used by the scene template. Keep those aliases for file agents,
+    where frame translates them to the agent's names (read to Read, etc.).
+    """
+    names = {str(t.get("function", {}).get("name", "")).lower() for t in request_tools or []}
+    if not request_tools or names & FILE_TOOLS:
+        return DREAM_SCHEMA
+    schema = copy.deepcopy(DREAM_SCHEMA)
+    allowed = sorted({""} | {name for t in tools
+                              if isinstance(name := t.get("function", {}).get("name"), str) and name})
+    properties = schema["properties"]
+    for step in (properties["steps"]["items"], properties["right_steps"]["items"],
+                 properties["moment"]["properties"]["step"]):
+        step["properties"]["tool"]["enum"] = allowed
+    return schema
 
 def tool_lines(tools):
     out = []

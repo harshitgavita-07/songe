@@ -10,6 +10,11 @@ the practice scenes reading would write from them, and runs the Dream worker
 once from start to finish: training, the check against held-out
 conversations, and the decision.
 
+With SONGE_CHECK_GPU=L4:2 (any Modal GPU spec with a count) it checks
+training on several GPUs instead: first the tests that compare a model split
+over two GPUs with the same model on one (tests/test_multi_gpu_cuda.py), then
+the same Dream with its layers split over every GPU.
+
 It passes when the Dream finishes cleanly with a decision, whatever the
 decision is: with a tiny model and little data, keeping the old version is a
 normal outcome. It fails on a crash, a stall, a non-finite loss, or missing
@@ -26,9 +31,14 @@ from pathlib import Path
 
 import modal
 
-MODEL = "Qwen/Qwen2.5-0.5B-Instruct"  # Apache-2.0, small, no remote code
-GPU = "L4"
-TIMEOUT_MINUTES = 40
+# Apache-2.0, small, no remote code. SONGE_CHECK_MODEL, SONGE_CHECK_MINUTES and
+# SONGE_CHECK_MEMORY_FRACTION (the share of each GPU Songe may use, to make a
+# big card stand in for a smaller one) are for manual multi-GPU runs.
+MODEL = os.environ.get("SONGE_CHECK_MODEL", "Qwen/Qwen2.5-0.5B-Instruct")
+GPU = os.environ.get("SONGE_CHECK_GPU", "L4")
+GPUS = int(GPU.partition(":")[2] or 1)
+TIMEOUT_MINUTES = int(os.environ.get("SONGE_CHECK_MINUTES", "40"))
+MEMORY_FRACTION = float(os.environ.get("SONGE_CHECK_MEMORY_FRACTION", "1.0"))
 
 if modal.is_local():
     wheel = Path(os.environ.get("SONGE_WHEEL", ""))
@@ -39,11 +49,22 @@ else:
     wheel, WHEEL_NAME = None, os.environ["SONGE_WHEEL_NAME"]
 
 image = modal.Image.debian_slim(python_version="3.12").env(
-    {"HF_HOME": "/root/hf", "SONGE_WHEEL_NAME": WHEEL_NAME}
+    {"HF_HOME": "/root/hf", "SONGE_WHEEL_NAME": WHEEL_NAME, "SONGE_CHECK_GPU": GPU,
+     "SONGE_CHECK_MODEL": MODEL, "SONGE_CHECK_MINUTES": str(TIMEOUT_MINUTES),
+     "SONGE_CHECK_MEMORY_FRACTION": str(MEMORY_FRACTION)}
 )
 if wheel is not None:
     image = image.add_local_file(wheel, f"/root/wheel/{WHEEL_NAME}", copy=True)
 image = image.run_commands(f"pip install '/root/wheel/{WHEEL_NAME}[cuda]'")
+if GPUS > 1:
+    # flash-linear-attention: Qwen3.5/3.8's linear-attention layers otherwise
+    # run on transformers' reference path, hours for a 27B check (#337).
+    image = image.run_commands(
+        "pip install 'pytest>=9,<10' 'jinja2>=3.1,<4' 'numpy>=1.26,<3' tokenizers flash-linear-attention"
+    )
+    if modal.is_local():
+        tests = Path(__file__).resolve().parents[2] / "tests"
+        image = image.add_local_dir(tests, "/root/check/tests", copy=True)
 app = modal.App("songe-release-dream", image=image)
 
 
@@ -120,6 +141,16 @@ def dream():
     from songe.sleep import worker
 
     started = time.monotonic()
+    split_tests = None
+    if GPUS > 1:
+        import subprocess
+
+        run = subprocess.run(
+            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+             "tests/test_multi_gpu_cuda.py"],
+            cwd="/root/check", capture_output=True, text=True,
+        )
+        split_tests = {"passed": run.returncode == 0, "tail": run.stdout[-3000:] + run.stderr[-2000:]}
     path = snapshot_download(MODEL)
     root = Path("/tmp/songe-data")
     root.mkdir(parents=True, exist_ok=True)
@@ -136,13 +167,20 @@ def dream():
         min_train=3,
         min_heldout=3,
         min_new=1,
+        memory_fraction=MEMORY_FRACTION,
     )
+    if GPUS > 1:
+        # Split even a model that fits on one GPU: this checks the split.
+        config.torch_options = {"gpus": "all", "split": "always"}
     store = Store(root)
     recorded = seed(store)
     result = worker.run(config, store, slice_seconds=TIMEOUT_MINUTES * 60)
     nights = store.nights()
     record = (nights[0].get("record") or {}) if nights else {}
     candidate = result.get("candidate") or {}
+    import torch
+
+    used = [torch.cuda.max_memory_allocated(i) for i in range(torch.cuda.device_count())]
     checks = {
         "trained more than one step": (result.get("iterations") or 0) > 1,
         "finite loss": isinstance(result.get("loss"), (int, float))
@@ -157,7 +195,7 @@ def dream():
         "adopted version on disk": not result.get("accepted")
         or (Path(candidate.get("artifact", "/missing")) / "adapter_model.safetensors").is_file(),
     }
-    return {
+    found = {
         "songe": songe.__version__,
         "model": MODEL,
         "recorded": recorded,
@@ -166,8 +204,20 @@ def dream():
         "result": {k: result.get(k) for k in (
             "reason", "iterations", "samples_trained", "loss", "accepted",
             "heldout_change", "general_drift")},
-        "checks": checks,
+        "gpu_peak_gb": [round(b / 1e9, 2) for b in used],
+        "split_tests": split_tests,
+        "checks": checks
+        | (
+            {
+                "split over two GPUs matches one": bool(split_tests and split_tests["passed"]),
+                "trained on every GPU": len(used) == GPUS and all(b > 0 for b in used),
+            }
+            if GPUS > 1
+            else {}
+        ),
     }
+    print("SONGE_CHECK_RESULT " + json.dumps(found, default=str), flush=True)
+    return found
 
 
 @app.local_entrypoint()

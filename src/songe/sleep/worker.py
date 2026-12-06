@@ -187,6 +187,15 @@ def verify_work(work, store, night):
         raise StorageWait(f"Learning work is unavailable or no longer owned: {work}")
 
 
+def check_time(record):
+    """Add the time since this slice's check began to the Dream's check time."""
+    began = record.pop("check_began", None)
+    if isinstance(began, (int, float)):
+        record["check_seconds"] = record.get("check_seconds", 0) + max(
+            0, time.time() - began
+        )
+
+
 def run(
     config,
     store,
@@ -849,6 +858,10 @@ def run(
             # 50 min instead of ~26). Agent activity, pause and the memory
             # guard still stop it at once (signals and state checks).
             deadline = float("inf")
+        # The report's check time: summed over the slices the check runs in
+        # (a check stopped by the user's activity resumes later; the wait
+        # between is not check time).
+        record["check_began"] = time.time()
         store.night(night, phase="check", progress=0.7, record=record)
         # A slice short on memory waits here, with training kept, instead of
         # scoring a subset: results stay comparable and a finished gate stays
@@ -941,9 +954,12 @@ def run(
             name += "-" + gate_key(steps)
             rows = journal.load(name, [])
             gate_progress("refs:" + name, len(rows))
-            for step in steps[len(rows) :]:
+            from .evaluate import REFERENCE_BATCH
+
+            width = REFERENCE_BATCH if callable(getattr(backend, "rollouts", None)) else 1
+            for start in range(len(rows), len(steps), width):
                 check()
-                rows.extend(references(backend, [step], cache=reference_cache))
+                rows.extend(references(backend, steps[start:start + width], cache=reference_cache))
                 journal.commit(name, rows)
                 gate_progress("refs:" + name, len(rows))
             return rows
@@ -1159,7 +1175,8 @@ def run(
                         backend, journal, moments, name, check, notes=staying
                     )
                     rows = judged.judge(
-                        backend, journal, moments, before_answers, after_answers, name, check)
+                        backend, journal, moments, before_answers, after_answers, name, check,
+                        store=store)
                     back = judged.kept_back(learned_now(scale), rows, session)
                     if not back:
                         break
@@ -1179,7 +1196,7 @@ def run(
                 backend.scale_delta(baseline, trained, scale)
 
         def with_outcomes(rows, verdicts):
-            keys = ("outcome", "by", "served", "learned")
+            keys = (*judged.FIELDS, "served", "learned")
             return [r | ({k: verdicts[r["id"]][k] for k in keys if k in verdicts[r["id"]]}
                          if r["id"] in verdicts else {}) for r in rows]
 
@@ -1271,7 +1288,7 @@ def run(
             verdicts = judged_outcomes(scale)
             judged_rows = [
                 {"id": s["id"], "conversation": s["conversation"], **{
-                    k: verdicts[s["id"]][k] for k in ("outcome", "by", "served", "learned")
+                    k: verdicts[s["id"]][k] for k in (*judged.FIELDS, "served", "learned")
                     if k in verdicts[s["id"]]}}
                 for s in heldout if s["id"] in verdicts
             ]
@@ -1467,6 +1484,7 @@ def run(
                     logging.getLogger("songe").warning("learned_unavailable %s: %s", type(exc).__name__, exc)
                     record["learned_error"] = type(exc).__name__
                 store.night(night, record=record)
+        check_time(record)
         record.update(decision.dict())
         change = decision.heldout_change
         store.event(
@@ -1554,12 +1572,14 @@ def run(
         store.set("disk_wait", str(exc))
         if night is not None:
             record[reason_key] = str(exc)
+            check_time(record)
             store.night(night, status="interrupted", record=record)
         return {"reason": str(exc)}
     except (Interrupted, OversizedStep) as exc:
         interrupted_by = interrupted_by or str(exc) or "activity"
         if night is not None:
             record[reason_key] = interrupted_by
+            check_time(record)
             store.night(night, status="interrupted", record=record)
         return {"interrupted": True}
     except BaseException as exc:
@@ -1575,6 +1595,7 @@ def run(
             # and resumes when there is room.
             if night is not None:
                 record[reason_key] = "Waiting for memory"
+                check_time(record)
                 store.night(night, status="interrupted", record=record)
             raise
 

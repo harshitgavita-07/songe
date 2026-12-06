@@ -47,16 +47,113 @@ def linux_mlx_accelerator():
     raise OSError("MLX training requires a verified Apple unified-memory GPU on Linux")
 
 
+def same_gpu(a, b):
+    """GPU UUIDs as NVML writes them ("GPU-1a2b...") and as torch does ("1a2b...")."""
+    def norm(value):
+        value = str(value).strip().lower()
+        return value[4:] if value.startswith("gpu-") else value
+
+    return bool(a) and bool(b) and norm(a) == norm(b)
+
+
+def trains_on_one_gpu(model):
+    """Models whose weights cannot be split over GPUs yet: packed experts
+    (Inkling-2, Flash-Next) and checkpoints stored quantized (FP8, NVFP4)."""
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    try:
+        raw = json.loads((Path(model) / "config.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return False
+    if raw.get("quantization_config"):
+        return True
+    from .backends import packed_experts
+
+    return packed_experts.supports(
+        SimpleNamespace(model_type=raw.get("model_type"), quantization_config=None)
+    )
+
+
+def gpus_needed(model, totals, fraction=1.0, split="auto"):
+    """How many of the chosen GPUs (totals: each one's memory, in order) a
+    Deep Dream trains on: as few as hold the model's weights in bf16, so a
+    model that fits on one GPU trains there as before; every chosen GPU when
+    none hold it (then in 4-bit) or split is "always". Decided from file
+    headers and total memory, never free memory, so the memory guard and the
+    trainer, in different processes and at different times, agree."""
+    count = len(totals)
+    if count <= 1 or split == "always":
+        return count
+    if split != "auto":
+        raise ValueError(f"split: auto or always, not {split!r}")
+    from pathlib import Path
+
+    if not model or not Path(model).is_dir() or trains_on_one_gpu(model):
+        return 1  # an unknown size or a model not yet split: one GPU, as before
+    try:
+        from .artifacts.storage import tensor_sizes
+
+        need = tensor_sizes(model, 1)[0]  # bf16 bytes: two per parameter
+    except Exception:  # noqa: BLE001 - unreadable: one GPU, as before
+        return 1
+    if not need:
+        return 1
+    held = 0
+    for used, total in enumerate(totals, 1):
+        held += total * fraction
+        if need <= held:
+            return used
+    return count
+
+
+def chosen_gpus(gpus, count, uuid_of):
+    """Positions (0..count-1, in the order torch numbers the visible GPUs)
+    that torch_options.gpus names: "all", or a list of positions and UUIDs.
+    uuid_of(position) gives that GPU's UUID. Training-side and telemetry-side
+    both resolve the choice through this one function."""
+    if gpus == "first":
+        return [0] if count else []
+    if gpus in (None, "all"):
+        return list(range(count))
+    if isinstance(gpus, (str, int)):
+        gpus = [gpus]
+    chosen = []
+    for gpu in gpus:
+        if isinstance(gpu, int) or (isinstance(gpu, str) and gpu.isdigit()):
+            position = int(gpu)
+            if not 0 <= position < count:
+                raise OSError(f"GPU {gpu} is not one of the {count} visible GPUs")
+        else:
+            matches = [i for i in range(count) if same_gpu(uuid_of(i), gpu)]
+            if len(matches) != 1:
+                raise OSError(f"GPU {gpu} is not visible")
+            position = matches[0]
+        if position not in chosen:
+            chosen.append(position)
+    if not chosen:
+        raise OSError("No GPU chosen for training")
+    return chosen
+
+
 class TrainingPlatform:
-    """Probe only the device the backend selects, preserving missing sensors."""
+    """Probe only the devices the backend trains on, preserving missing sensors.
+
+    An explicit torch_options.device ("cuda:1") is one GPU, as before. Left
+    to "auto", training may use the GPUs torch_options.gpus names (all by
+    default) and uses as few of them as the model needs (gpus_needed); every
+    GPU it uses is watched."""
 
     def __init__(self, platform, config):
         self.platform, self.name = platform, platform.name
         self._songe_accelerators = set()
         self.linux_mlx = self.name == "linux" and config.backend == "mlx"
+        self.indices, self.chosen = [], []
         if self.linux_mlx:
             return
         requested = config.torch_options.get("device", "auto")
+        gpus = config.torch_options.get("gpus", "all")
+        split = config.torch_options.get("split", "auto")
         devices = platform.accelerators() if platform.name != "darwin" else []
         if requested.startswith("xpu"):
             raise ValueError(
@@ -87,31 +184,64 @@ class TrainingPlatform:
         # device to look up: read as one, "-1" matched no identifier and
         # raised before the lines below that handle it were reached.
         hidden = kind == "cuda" and visible in {"", "-1"}
-        if visible and requested != "cpu" and not hidden:
-            tokens = visible.split(",")
-            if index >= len(tokens):
+        tokens = visible.split(",") if visible and requested != "cpu" and not hidden else None
+
+        def telemetry(position):
+            """The telemetry index (nvidia-smi's, PCI order) of the GPU torch
+            numbers position. Torch is told to number by PCI bus too
+            (CUDA_DEVICE_ORDER), so without a visible list they agree."""
+            if tokens is None:
+                return position
+            if position >= len(tokens):
                 raise OSError("Selected accelerator is outside the visible device list")
-            if tokens[index].isdigit():
-                index = int(tokens[index])
-            else:
-                matches = [
-                    i
-                    for i, a in enumerate(candidates)
-                    if a.identifier and a.identifier.startswith(tokens[index])
-                ]
-                if len(matches) != 1:
-                    raise OSError("Visible accelerator memory telemetry is unavailable")
-                index = matches[0]
+            if tokens[position].isdigit():
+                return int(tokens[position])
+            matches = [
+                i
+                for i, a in enumerate(candidates)
+                if a.identifier and a.identifier.startswith(tokens[position])
+            ]
+            if len(matches) != 1:
+                raise OSError("Visible accelerator memory telemetry is unavailable")
+            return matches[0]
+
         if hidden:
             candidates = []
             if requested == "auto":
                 kind = "cpu"
-        self.index = index
-        self.selected = (
-            (kind, candidates[index].identifier or candidates[index].name)
-            if index < len(candidates)
-            else None
-        )
+        if requested == "auto" and kind in {"cuda", "rocm"} and candidates:
+            count = len(tokens) if tokens is not None else len(candidates)
+
+            def uuid_of(position):
+                i = telemetry(position)
+                return candidates[i].identifier if i < len(candidates) else None
+
+            positions = chosen_gpus(gpus, count, uuid_of)
+            if len(positions) > 1:
+                totals = [candidates[telemetry(p)].memory_total for p in positions]
+                positions = positions[
+                    : gpus_needed(
+                        getattr(config, "model", ""),
+                        totals,
+                        getattr(config, "memory_fraction", 1.0),
+                        split,
+                    )
+                ]
+        else:
+            positions = [index]
+        self.positions = positions
+        for position in positions:
+            if kind not in {"cuda", "rocm"} and not candidates:
+                break
+            i = telemetry(position) if kind in {"cuda", "rocm"} else position
+            if i >= len(candidates):
+                self.indices, self.chosen = [], []
+                break
+            self.indices.append(i)
+            self.chosen.append((kind, candidates[i].identifier or candidates[i].name))
+        # The first chosen GPU, for callers that name one device.
+        self.index = self.indices[0] if self.indices else index
+        self.selected = self.chosen[0] if self.chosen else None
         if kind in {"cuda", "rocm"} and self.selected is None:
             raise OSError("Selected accelerator memory telemetry is unavailable")
 
@@ -127,13 +257,13 @@ class TrainingPlatform:
         devices = [
             a for a in self.platform.accelerators() if a.kind == self.selected[0]
         ]
-        devices = [devices[self.index]] if self.index < len(devices) else []
-        devices = [
-            a for a in devices if (a.kind, a.identifier or a.name) == self.selected
-        ]
-        if not devices:
-            raise OSError("Selected accelerator memory telemetry is unavailable")
-        return devices
+        found = []
+        for i, identity in zip(self.indices, self.chosen, strict=True):
+            if i < len(devices) and (devices[i].kind, devices[i].identifier or devices[i].name) == identity:
+                found.append(devices[i])
+            else:
+                raise OSError("Selected accelerator memory telemetry is unavailable")
+        return found
 
     def __getattr__(self, name):
         return getattr(self.platform, name)
@@ -581,6 +711,10 @@ def guard(
     Critical pressure bypasses the graceful path. Escalation, attributable paging
     and unsafe projections interrupt, then kill after the bounded save interval.
     Callbacks receive a Snapshot with a machine-readable stop_reason.
+
+    margin_bytes may be a function of the current sample: a margin learned
+    from pressure history is then read again at each sample, so a boundary
+    the history has dropped (on_sample observes into it) stops nothing (#333).
     """
     platform, policy = platform or current(), policy or GuardPolicy()
     stop = stop or threading.Event()
@@ -614,7 +748,7 @@ def guard(
         "error_bytes": prediction_error_bytes,
         "device_peak_bytes": predicted_device_bytes,
         "device_error_bytes": device_prediction_error_bytes,
-        "margin_bytes": margin_bytes,
+        "margin_bytes": None if callable(margin_bytes) else margin_bytes,
     }
 
     def notify(callback, sample, critical=False):
@@ -634,19 +768,26 @@ def guard(
             memory = snapshot(platform)
             if baseline is None:
                 baseline = memory
+            # Live (#333): a PSI spike while an FP8 model loaded was learned
+            # as "critical at 178.4 of 188 GB free". The history dropped it
+            # once normal samples came, but the guard kept the 179 GB margin
+            # read before the start and stopped a 4.5 GB measurement at 177.6
+            # GB free. Read before this sample is observed: the sample a
+            # boundary would stop is not also the one that drops it.
+            margin = margin_bytes(memory) if callable(margin_bytes) else margin_bytes
+            if on_sample:
+                with contextlib.suppress(Exception):
+                    on_sample(memory)
             if previous is None:
-                previous = {"ram": baseline.available - margin_bytes} | {
+                previous = {"ram": baseline.available - margin} | {
                     f"{a.kind}:{i}": a.memory_free
                     for i, a in enumerate(getattr(baseline, "vram", ()))
                 }
                 observations.append((started, previous, initial_rss))
-            if on_sample:
-                with contextlib.suppress(Exception):
-                    on_sample(memory)
             devices = memory.vram
             if not running(process) or stop.is_set():
                 return None
-            resources = {"ram": memory.available - margin_bytes} | {
+            resources = {"ram": memory.available - margin} | {
                 f"{a.kind}:{i}": a.memory_free for i, a in enumerate(devices)
             }
             elapsed = max(now - last_time, policy.min_interval)
@@ -757,6 +898,7 @@ def guard(
                 else None
             )
             prediction = prediction | {
+                "margin_bytes": margin,
                 "remaining_need_bytes": need,
                 "projected_available_bytes": memory.available - need
                 if need is not None
@@ -804,7 +946,7 @@ def guard(
                 rule = "process_paging"
             elif paging and sustained_paging(paging, now):
                 rule = "attributed_paging"
-            elif need is not None and memory.available - need < margin_bytes:
+            elif need is not None and memory.available - need < margin:
                 rule = "predicted_margin"
             # Past its prediction (and its error), a child may grow by as
             # much again as it has overrun so far. It stops when the room left
@@ -816,7 +958,7 @@ def guard(
                 predicted_peak_bytes is not None
                 and rss is not None
                 and rss > predicted_peak_bytes + prediction_error_bytes
-                and memory.available - margin_bytes
+                and memory.available - margin
                 < 2 * (rss - predicted_peak_bytes)
             ):
                 rule = "prediction_exceeded"
@@ -908,12 +1050,21 @@ def guarded_run(
     pressure_data=None,
     prediction_error_bytes=0,
     device_prediction_error_bytes=0,
+    child_bytes=None,
     **kwargs,
 ):
-    """subprocess.run equivalent, with isolation, bounded cancellation and guard."""
+    """subprocess.run equivalent, with isolation, bounded cancellation and guard.
+
+    child_bytes: the child's own size when the caller knows it. Otherwise the
+    child is assumed as large as this interpreter, which is wrong for one that
+    holds a model in host RAM (Flash-Next's trainer: 69 GB)."""
     platform, policy = platform or current(), policy or GuardPolicy()
     interpreter_bytes = (
-        platform.process_bytes(os.getpid()) if hasattr(platform, "process_bytes") else 0
+        child_bytes
+        if child_bytes is not None
+        else platform.process_bytes(os.getpid())
+        if hasattr(platform, "process_bytes")
+        else 0
     )
     memory = capture_baseline(
         platform,
@@ -927,7 +1078,12 @@ def guarded_run(
         margin_bytes=margin_bytes,
         pressure_data=pressure_data,
     )
-    margin_bytes = learned_margin(memory, pressure_data, margin_bytes)
+    floor = margin_bytes
+
+    def live_margin(sample):
+        # Read again each sample: on_sample keeps pressure_data current.
+        return learned_margin(sample, pressure_data, floor)
+
     events = []
     finished = threading.Event()
     kwargs = process_options() | kwargs
@@ -949,7 +1105,7 @@ def guarded_run(
             "stop": finished,
             "on_sample": on_sample,
             "baseline": memory,
-            "margin_bytes": margin_bytes,
+            "margin_bytes": live_margin if pressure_data is not None else margin_bytes,
             "predicted_peak_bytes": required_bytes or None,
             "predicted_device_bytes": (
                 required_bytes

@@ -393,7 +393,8 @@ def test_control_commands_print_results(tmp_path, monkeypatch, capsys):
         (["sleep", "--now"], "✓ Learning requested · songe status\n"),
         (
             ["forget", "--yes"],
-            "✓ Conversations deleted · learning paused · songe resume to continue\n",
+            "✓ Conversations and preferences deleted · learned versions kept"
+            " · learning paused · songe resume to continue\n",
         ),
     ]:
         assert cli.main(args + command) == 0

@@ -132,7 +132,8 @@ See [the publisher action's instructions](https://github.com/pypa/gh-action-pypi
 2. Set the same stable or preview version in `pyproject.toml` and
    `src/songe/__init__.py`, and run `uv lock`. Tag names use `v`, for example
    `v0.1.0` or `v0.1.0a2`; the Homebrew updater accepts stable versions and
-   `a`, `b`, and `rc` previews, ordered using PEP 440.
+   `a`, `b`, and `rc` previews, ordered using PEP 440. Rename the
+   `Unreleased` section of `CHANGELOG.md` to the version and date.
 3. Validate from a clean checkout:
 
    ```sh
@@ -153,6 +154,10 @@ See [the publisher action's instructions](https://github.com/pypa/gh-action-pypi
 6. Update the tap as below. The optional notification job runs only after PyPI
    publication. If it fails, rerun that job or dispatch the tap updater manually;
    do not rerun a successful PyPI upload to repair a tap notification.
+7. Publish a GitHub release for the tag with that version's `CHANGELOG.md`
+   section as its notes:
+   `gh release create v<version> --prerelease --title "Songe <version>" --notes-file <section>`
+   (drop `--prerelease` for a stable version).
 
 ## Homebrew tap
 

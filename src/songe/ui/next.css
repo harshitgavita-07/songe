@@ -55,6 +55,7 @@ details > summary::-webkit-details-marker { display: none; }
 .status p > span { display: block; }
 .status .label { margin-bottom: .125rem; }
 .signature { color: var(--faint); font-size: .75rem; }
+.forget-line .text-action { color: var(--faint); font-size: .75rem; }
 main { min-width: 0; max-width: 52rem; }
 
 /* Models in the rail: name, then one grey line of state. */
@@ -314,7 +315,7 @@ mark.after { background: color-mix(in srgb, var(--p) 18%, transparent); }
 .lesson-list .remove-lesson { margin-left: .5rem; font-size: .75rem; }
 .undo-quick { margin-right: 1rem; }
 
-/* Learn with a cloud model: a row in the rail, a badge by the wordmark,
+/* Frontier distillation: a row in the rail, a badge by the wordmark,
    and its two dialogs (what is sent; setup). */
 .rail-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem .75rem; }
 .cloud-badge { padding: .0625rem .5rem; border-radius: 999px; background: var(--lav); color: var(--p); font-size: .6875rem; font-weight: 500; letter-spacing: .04em; white-space: nowrap; }
@@ -337,6 +338,9 @@ mark.after { background: color-mix(in srgb, var(--p) 18%, transparent); }
 .cloud-field input[hidden], .cloud-key[hidden] { display: none; }
 .cloud-key { font-family: var(--mono); font-size: .8125rem; }
 .cloud-note { margin-bottom: .75rem; font-size: .8125rem; }
+.cloud-note[hidden], .cloud-warning[hidden] { display: none; }
+.cloud-warning { display: flex; gap: .5rem; align-items: flex-start; margin-top: .5rem; padding: .5rem .625rem; border: 1px solid var(--line); border-radius: .375rem; }
+.cloud-warning input { margin-top: .2rem; flex: none; }
 .cloud-result { min-height: 1.25rem; font-size: .875rem; }
 .cloud-result[data-ok="false"] { color: var(--rust); }
 .cloud-result[data-ok="true"] { color: var(--p); }
@@ -346,3 +350,93 @@ mark.after { background: color-mix(in srgb, var(--p) 18%, transparent); }
 .cloud-calls ul { margin: .5rem 0 0; padding: 0; list-style: none; }
 .cloud-calls li { padding: .375rem 0; border-bottom: 1px solid var(--line); }
 .cloud-preview { display: block; margin-top: .125rem; color: var(--faint); font: 400 .75rem/1.5 var(--mono); overflow-wrap: anywhere; }
+
+/* The Deep Dream panel: a wide dialog over the page, the lessons it trains
+   picked before it starts. The default (start with the lessons shown) is the
+   one large button; only the lesson list scrolls, so Start stays in view. */
+.deep-backdrop { position: fixed; inset: 0; z-index: 60; display: flex; align-items: center; justify-content: center; padding: 16px; background: rgba(28, 22, 52, .28); }
+.deep-panel { position: relative; display: flex; flex-direction: column; width: min(760px, calc(100vw - 32px)); max-height: calc(100vh - 64px); overflow: hidden; padding: 1.5rem 1.75rem 1.25rem; border: 1px solid var(--line); border-radius: .875rem; background: var(--paper); color: var(--ink); box-shadow: 0 18px 48px rgba(0, 0, 0, .18); text-align: left; }
+.deep-panel:focus { outline: none; }
+.deep-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.deep-head h3 { margin: 0; font-size: 1.125rem; }
+.deep-about { margin: .375rem 0 1rem; font-size: .875rem; }
+.deep-unread { margin: 0 0 1rem; padding: .625rem .75rem; border-radius: .5rem; background: var(--lav); font-size: .875rem; }
+.deep-lessons { margin: 0 0 1rem; padding: 0; list-style: none; border-top: 1px solid var(--line); }
+.deep-panel > .deep-lessons { flex: 1 1 auto; min-height: 4rem; overflow-y: auto; }
+.deep-panel > :not(.deep-lessons) { flex: none; }
+.lesson-row { display: flex; align-items: flex-start; gap: .75rem; padding: .75rem 0; border-bottom: 1px solid var(--line); font-size: .875rem; }
+.lesson-row input[type=checkbox] { margin-top: .2rem; }
+.lesson-main { flex: 1; display: flex; flex-direction: column; gap: .2rem; min-width: 0; }
+.lesson-text { max-width: 65ch; display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.lesson-row .evidence { font-size: .75rem; }
+.lesson-row .text-action { flex: none; margin-left: auto; font-size: .8125rem; }
+.lesson-row.off .lesson-main { opacity: .5; }
+.deep-gpus { margin: .5rem 0 .875rem; }
+.deep-gpus-title { margin: 0 0 .25rem; font-weight: 600; }
+.deep-gpus ul { margin: 0; padding: 0; list-style: none; }
+.deep-gpus li { padding: .125rem 0; }
+.deep-gpus label { cursor: pointer; }
+.deep-gpus-use { margin: .25rem 0 0; font-size: .9375rem; }
+.deep-start { position: relative; overflow: hidden; display: block; width: 100%; padding: 1rem; border: 0; border-radius: .625rem; background: var(--p); color: var(--paper); font: inherit; font-size: 1.0625rem; font-weight: 600; cursor: pointer; }
+.deep-start:hover, .deep-start:focus-visible { filter: brightness(1.08); outline: none; }
+.deep-start-label { position: relative; }
+.deep-progress { position: absolute; inset: 0 auto 0 0; width: 0; background: rgba(255, 255, 255, .28); animation-name: deep-fill; animation-timing-function: linear; animation-fill-mode: forwards; }
+@keyframes deep-fill { from { width: 0; } to { width: 100%; } }
+@media (prefers-reduced-motion: reduce) { .deep-progress { animation-name: none; width: 100%; } }
+.deep-foot { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; margin-top: .75rem; font-size: .8125rem; }
+.deep-auto { display: inline-flex; align-items: center; gap: .3rem; color: var(--muted); cursor: pointer; }
+.lesson-editing { flex-direction: column; align-items: stretch !important; }
+.lesson-edit { width: 100%; box-sizing: border-box; padding: .5rem; border: 1px solid var(--line); border-radius: .5rem; font: inherit; font-size: .8125rem; resize: vertical; }
+.edit-actions { display: flex; gap: .75rem; align-items: center; margin-top: .375rem; }
+.small-primary { padding: .3rem .75rem; border: 0; border-radius: .375rem; background: var(--p); color: var(--paper); font: inherit; font-size: .8125rem; cursor: pointer; }
+.lesson-list .text-action { margin-left: .5rem; font-size: .75rem; }
+/* Phone: a bottom sheet. */
+@media (max-width: 640px) {
+  .deep-backdrop { align-items: flex-end; padding: 0; }
+  .deep-panel { width: 100%; max-height: 85vh; padding: 1.25rem 1rem 1rem; border-radius: 1rem 1rem 0 0; }
+}
+@media (prefers-color-scheme: dark) { .deep-backdrop { background: rgba(0, 0, 0, .55); } }
+
+/* Edit lessons: the secondary action under Start, plainly visible but less
+   than it (an outline in the accent colour); per-lesson Edit in the accent. */
+.deep-import { display: flex; flex-wrap: wrap; align-items: center; gap: .75rem; margin: 0 0 1rem; padding: .75rem; border: 1px solid var(--p); border-radius: .625rem; background: var(--lav); }
+.deep-import p { flex: 1 1 14rem; margin: 0; font-size: .875rem; }
+.deep-import-button { padding: .5rem 1rem; border: 0; border-radius: .5rem; background: var(--p); color: var(--paper); font: inherit; font-size: .875rem; font-weight: 600; cursor: pointer; }
+.deep-import-button:hover, .deep-import-button:focus-visible { filter: brightness(1.08); outline: none; }
+.lesson-row.already { padding-left: 1.75rem; }
+.lesson-row.already .lesson-text, .lesson-row.already .evidence { opacity: .55; }
+.lesson-facts { display: flex; flex-wrap: wrap; align-items: baseline; gap: .5rem; }
+.lesson-row .check-why { margin-left: 0; font-size: .75rem; color: var(--p); opacity: 1; }
+.check-evidence { display: flex; flex-direction: column; gap: .75rem; margin-top: .5rem; }
+.check-example { padding: .625rem .75rem; border-radius: .5rem; background: var(--tint); }
+.check-request { margin: 0 0 .5rem; font-size: .75rem; }
+.check-pair { display: grid; grid-template-columns: 1fr 1fr; gap: .5rem; }
+@media (max-width: 600px) { .check-pair { grid-template-columns: 1fr; } }
+.check-answer { min-width: 0; }
+.check-answer h5 { margin: 0 0 .25rem; font-size: .6875rem; font-weight: 600; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
+.check-answer pre { margin: 0; max-height: 9rem; overflow: auto; white-space: pre-wrap; word-break: break-word; font: 400 .75rem/1.5 var(--mono); }
+.check-judged { margin: .5rem 0 0; font-size: .75rem; }
+.deep-group { padding: .75rem 0 .25rem; color: var(--p); font-size: .8125rem; font-weight: 600; }
+.deep-edit { padding: .45rem .9rem; border: 1px solid var(--p); border-radius: .5rem; background: transparent; color: var(--p); font: inherit; font-size: .875rem; font-weight: 500; cursor: pointer; }
+.deep-edit:hover, .deep-edit:focus-visible { background: var(--lav); outline: none; }
+/* Every Edit (and the other per-lesson actions) as one family: the outline
+   button of Edit lessons, smaller; Remove in a neutral outline, so it never
+   looks like the main action. */
+.outline-small { flex: none; padding: .2rem .6rem; border: 1px solid var(--p); border-radius: .375rem; background: transparent; color: var(--p); font: inherit; font-size: .75rem; font-weight: 500; line-height: 1.4; cursor: pointer; }
+.outline-small:hover, .outline-small:focus-visible { background: var(--lav); outline: none; }
+.outline-small.neutral { border-color: var(--faint, var(--muted)); color: var(--muted); }
+.outline-small.neutral:hover, .outline-small.neutral:focus-visible { border-color: var(--muted); background: var(--tint, transparent); }
+.lesson-row .outline-small { margin-left: auto; align-self: flex-start; }
+.lesson-list .outline-small { margin-left: .5rem; }
+
+/* Where a lesson comes from: the evidence line opens a small popover. */
+.sources-wrap { position: relative; display: inline; }
+.evidence-trigger { cursor: help; text-decoration: underline dotted; text-underline-offset: 3px; }
+.evidence-trigger:focus-visible { outline: 2px solid var(--p); outline-offset: 2px; border-radius: 2px; }
+.sources-pop { display: none; position: fixed; z-index: 80; width: min(26rem, calc(100vw - 16px)); padding: .625rem .75rem; border: 1px solid var(--line); border-radius: .5rem; background: var(--paper); color: var(--ink); box-shadow: 0 8px 24px rgba(0, 0, 0, .16); font-size: .8125rem; line-height: 1.4; text-align: left; }
+.sources-pop ul { margin: 0; padding: 0; list-style: none; }
+.sources-pop li { display: flex; flex-direction: column; gap: .1rem; padding: .375rem 0; border-bottom: 1px solid var(--line); }
+.sources-pop li:last-child { border-bottom: 0; }
+.source-conv { font-weight: 500; }
+.source-said { font-size: .75rem; }
+.source-more { display: block; padding-top: .375rem; font-size: .75rem; }

@@ -1,4 +1,4 @@
-"""Learn with a cloud model: settings, key storage, redaction, budget, log,
+"""Frontier distillation: settings, key storage, redaction, budget, log,
 probe, API, CLI. No test reaches a real provider or keychain (conftest)."""
 
 import json
@@ -10,8 +10,9 @@ import httpx
 import pytest
 
 from songe import cloud
-from songe.cloud import client, keys, ledger
+from songe.cloud import catalog, client, keys, ledger
 from songe.cloud.redact import MARK, redact, redact_value
+from songe.wording import CLOUD_DISCLAIMER_VERSION
 
 KEY = "sk-or-v1-" + "0123456789abcdef0123456789abcdef"
 
@@ -158,6 +159,39 @@ def test_ordinary_code_is_left_alone(text):
     assert redact(text) == text
 
 
+@pytest.mark.parametrize("text,gone,mark", [
+    ("mail me at ann.lee+work@sous-labs.co.uk please", "ann.lee+work@sous-labs.co.uk", "[EMAIL]"),
+    ('git config user.email "frank@example.com"', "frank@example.com", "[EMAIL]"),
+    ("call +1 415-555-0132 tomorrow", "415-555-0132", "[PHONE]"),
+    ("office: (020) 7946 0958", "7946 0958", "[PHONE]"),
+    ("please call 0116 555 0192 at least 24 hours in advance", "0116 555 0192", "[PHONE]"),
+    ("Action Fraud: 0300 123 2040.", "123 2040", "[PHONE]"),
+    ("mobile 07700 900123", "900123", "[PHONE]"),
+    ("Paris: 01 23 45 67 89", "45 67 89", "[PHONE]"),
+    ("ssh deploy@10.0.12.7 -p 22", "10.0.12.7", "[IP]"),
+    ("server at 203.0.113.42:8080", "203.0.113.42", "[IP]"),
+])
+def test_contact_details_and_addresses_are_redacted(text, gone, mark):
+    out = redact(text)
+    assert gone not in out and mark in out
+
+
+@pytest.mark.parametrize("text", [
+    "released 2026-11-30, version 1.2.3",
+    "serve on 127.0.0.1:8000 or 0.0.0.0",
+    "@app.route('/users') and npm i @types/node",
+    "for i in range(1, 100): total += 365",
+    "commit 1a2b3c4 fixed 3 tests in 12.5 s",
+    "board:\n2048 1024 512 256\n4 8 16 32",
+    "sizes 1024 2048 4096 8192 tokens",
+    "invoice 0019284731, order 204-5512731-0091",
+    "dates 05.11.2026 and 01-12-2026, bits 0110 1001 1100 0011",
+    "port 0 8080 and 0 1 2 3 4 5",
+])
+def test_ordinary_numbers_and_decorators_stay(text):
+    assert redact(text) == text
+
+
 def test_url_credentials():
     out = redact("postgres://admin:pa55word@db.internal:5432/app")
     assert "pa55word" not in out and "db.internal:5432/app" in out
@@ -247,7 +281,7 @@ def test_no_environment_variable_turns_it_on(store, monkeypatch, provider):
     monkeypatch.setenv("OPENAI_API_KEY", KEY)
     assert cloud.load(store).enabled is False
     state = cloud.available(store)
-    assert not state and state.reason == "cloud learning is off"
+    assert not state and state.reason == "Frontier distillation is off"
     with pytest.raises(cloud.Unavailable):
         cloud.complete(store, [{"role": "user", "content": "hi"}], purpose="note")
     assert provider.requests == []
@@ -365,12 +399,13 @@ def test_custom_endpoint(store, monkeypatch):
         store, provider="custom", base_url="https://llm.example.com/v1/", model="custom-model"
     )
     assert settings.base_url == "https://llm.example.com/v1"
-    assert found.message == "works · 33k context · cost not reported · the budget is best effort"
+    assert found.message == "works · 33k context · cost not reported · the budget counts a cautious estimate"
     assert str(fake.chats[0].url) == "https://llm.example.com/v1/chat/completions"
     # A custom endpoint's model list may need the key; OpenRouter's header is not sent.
     assert fake.requests[0].headers["authorization"] == f"Bearer {KEY}"
     assert "x-title" not in fake.chats[0].headers
     assert cloud.summary(store)["cost_known"] is False
+    assert cloud.summary(store)["cost_basis"] == "estimate"
 
 
 def test_turning_off_stops_calls_at_once(store, provider):
@@ -386,7 +421,7 @@ def test_a_new_disclaimer_must_be_accepted_again(store, provider, monkeypatch):
     from songe import wording
 
     turn_on(store)
-    monkeypatch.setattr(wording, "CLOUD_DISCLAIMER_VERSION", 2)
+    monkeypatch.setattr(wording, "CLOUD_DISCLAIMER_VERSION", wording.CLOUD_DISCLAIMER_VERSION + 1)
     state = cloud.available(store)
     assert not state and "accept it again" in state.reason
 
@@ -443,15 +478,56 @@ def test_spent_budget_makes_it_unavailable(store, provider):
     assert cloud.load(store).enabled  # still on: tomorrow night it runs again
 
 
-def test_unknown_cost_is_best_effort(store, monkeypatch):
+def test_an_endpoint_without_prices_still_stops_at_the_budget(store, monkeypatch):
+    """A custom endpoint that reports no cost (OpenAI's own API): the budget
+    counts the model's list price, or a cautious estimate for a model Songe
+    doesn't know, and still binds."""
     fake = Provider(cost=None)
     monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(fake))
     turn_on(store, provider="custom", base_url="https://llm.example.com/v1",
             model="custom-model", budget_usd=0.01)
-    for _ in range(3):
-        cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note")
-    assert cloud.remaining(store) is None
-    assert ledger.spent(store)["cost_known"] is False
+    cost = 120 * 1e-5 + 8 * 5e-5  # the probe's usage at the estimate
+    reply = cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note", max_tokens=10)
+    assert reply.cost_source == "estimate" and reply.cost_usd == pytest.approx(cost)
+    assert ledger.spent(store)["estimated"] is True and ledger.spent(store)["cost_known"] is True
+    assert cloud.remaining(store) == pytest.approx(0.01 - 3 * cost)
+    sent = len(fake.chats)
+    with pytest.raises(cloud.Unavailable, match="budget"):
+        for _ in range(20):
+            cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note", max_tokens=10)
+    assert len(fake.chats) - sent < 20
+    # Refused before sending once a call could pass what is left.
+    assert ledger.calls(store)[-1]["sent"] is False and ledger.spent(store)["usd"] <= 0.01 + cost
+
+
+def test_a_listed_model_is_counted_at_its_list_price(store, monkeypatch):
+    fake = Provider(cost=None, models=False)  # no prices in its model list
+    monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(fake))
+    turn_on(store, provider="custom", base_url="https://api.openai.com/v1", model="gpt-6.2-sol")
+    assert cloud.summary(store)["cost_basis"] == "list"
+    reply = cloud.complete(store, [{"role": "user", "content": "x"}], purpose="sfd")
+    assert reply.cost_source == "list" and reply.cost_usd == pytest.approx(120 * 2e-6 + 8 * 1e-5)
+    assert catalog.list_price("openai/gpt-6.2-astra") == {"prompt": 8e-6, "completion": 4e-5}
+    assert catalog.list_price("someone/new-model") == {}
+
+
+def test_a_call_with_no_usage_counts_its_most(store, monkeypatch):
+    fake = Provider(cost=None, usage=False)
+    monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(fake))
+    turn_on(store, provider="custom", base_url="https://llm.example.com/v1", model="custom-model")
+    reply = cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note", max_tokens=100)
+    assert reply.cost_source == "estimate" and reply.cost_usd >= 100 * 5e-5
+
+
+def test_older_unpriced_calls_still_count(store, monkeypatch):
+    fake = Provider(cost=None)
+    monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(fake))
+    turn_on(store, provider="custom", base_url="https://llm.example.com/v1", model="custom-model",
+            budget_usd=0.01)
+    before = cloud.remaining(store)
+    ledger.record(store, purpose="note", provider="x", model="m", dream=None, sent_chars=1, preview="",
+                  sent=1, ok=1, prompt_tokens=100, completion_tokens=10, cost_usd=None, cost_source="unknown")
+    assert cloud.remaining(store) == pytest.approx(before - (100 * 1e-5 + 10 * 5e-5))
 
 
 def test_refused_key_turns_it_off_with_the_reason(store, provider, monkeypatch):
@@ -555,7 +631,8 @@ async def test_api_turns_on_only_after_disclaimer_and_probe(api, store, provider
         )
         assert refused.status_code == 400 and "Accept" in refused.json()["error"]
         details = (await api.get("/api/cloud")).json()
-        assert details["disclaimer"]["version"] == 1
+        assert details["disclaimer"]["version"] == CLOUD_DISCLAIMER_VERSION
+        assert any("practice scenes" in line for line in details["disclaimer"]["lines"])
         assert any("home folder" in line for line in details["disclaimer"]["lines"])
         assert details["models"][0]["id"] == details["recommended"]
         on = await api.patch("/api/settings", json={"cloud": {
@@ -578,7 +655,8 @@ async def test_api_probe_failure_is_a_plain_400(api, store, monkeypatch):
     monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(Provider(reply="maybe")))
     async with api:
         response = await api.patch("/api/settings", json={"cloud": {
-            "accept_disclaimer": 1, "enabled": True, "model": "anthropic/claude-sonnet-5.5", "api_key": KEY,
+            "accept_disclaimer": CLOUD_DISCLAIMER_VERSION, "enabled": True, "model": "anthropic/claude-sonnet-5.5",
+            "api_key": KEY,
         }})
     assert response.status_code == 400
     assert response.json()["error"] == "Not turned on · replies couldn't be read as a verdict"
@@ -611,9 +689,9 @@ def test_cli_on_for_scripts(installed, provider, monkeypatch, capsys):
     from songe.log import Store
 
     monkeypatch.setenv("SONGE_CLOUD_API_KEY", KEY)
-    assert cli("cloud", "on", "--accept-disclaimer", "--budget", "2") == 0
+    assert cli("distill", "on", "--accept-disclaimer", "--budget", "2") == 0
     out = capsys.readouterr().out
-    assert "Cloud learning on · anthropic/claude-sonnet-5.5 via OpenRouter · works" in out
+    assert "Frontier distillation on · anthropic/claude-sonnet-5.5 via OpenRouter · works" in out
     assert "home folder" in out  # the disclaimer was shown
     store = Store(installed)
     assert cloud.load(store).enabled and cloud.load(store).budget_usd == 2
@@ -625,9 +703,9 @@ def test_cli_on_for_scripts(installed, provider, monkeypatch, capsys):
 def test_cli_on_without_acceptance_or_key_changes_nothing(installed, provider, monkeypatch, capsys):
     from songe.log import Store
 
-    assert cli("cloud", "on") == 1
+    assert cli("distill", "on") == 1
     assert "--accept-disclaimer" in capsys.readouterr().err
-    assert cli("cloud", "on", "--accept-disclaimer") == 1
+    assert cli("distill", "on", "--accept-disclaimer") == 1
     assert "SONGE_CLOUD_API_KEY" in capsys.readouterr().err
     assert cloud.load(Store(installed)).enabled is False
     assert provider.requests == []
@@ -638,7 +716,7 @@ def test_cli_on_failing_probe(installed, monkeypatch, capsys):
 
     monkeypatch.setattr(client, "TRANSPORT", httpx.MockTransport(Provider(verdicts=("no",))))
     monkeypatch.setenv("SONGE_CLOUD_API_KEY", KEY)
-    assert cli("cloud", "on", "--accept-disclaimer") == 1
+    assert cli("distill", "on", "--accept-disclaimer") == 1
     assert "answered a clear test case wrongly" in capsys.readouterr().err
     assert cloud.load(Store(installed)).enabled is False
 
@@ -649,11 +727,12 @@ def test_cli_interactive_on(installed, provider, monkeypatch, capsys):
 
     from songe.log import Store
 
-    answers = iter(["y", "1", "2", "3"])  # accept, OpenRouter, model 2, $3
+    # OpenRouter, then accept what is sent to it, model 2, $3.
+    answers = iter(["1", "y", "2", "3"])
     monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
     monkeypatch.setattr("builtins.input", lambda prompt="": next(answers))
     monkeypatch.setattr(getpass, "getpass", lambda prompt="": KEY)
-    assert cli("cloud", "on") == 0
+    assert cli("distill", "on") == 0
     settings = cloud.load(Store(installed))
     assert settings.enabled and settings.model == "anthropic/claude-opus-5.5"
     assert settings.budget_usd == 3.0
@@ -663,15 +742,15 @@ def test_cli_off_status_and_test(installed, provider, monkeypatch, capsys):
     from songe.log import Store
 
     monkeypatch.setenv("SONGE_CLOUD_API_KEY", KEY)
-    cli("cloud", "on", "--accept-disclaimer")
+    cli("distill", "on", "--accept-disclaimer")
     capsys.readouterr()
-    assert cli("cloud", "status") == 0
+    assert cli("distill", "status") == 0
     out = capsys.readouterr().out
     assert "on" in out and "…cdef" in out and KEY not in out and "test" in out
-    assert cli("cloud", "test") == 0
+    assert cli("distill", "test") == 0
     assert "works" in capsys.readouterr().out
-    assert cli("cloud", "off", "--forget-key") == 0
-    assert "Cloud learning off" in capsys.readouterr().out
+    assert cli("distill", "off", "--forget-key") == 0
+    assert "Frontier distillation off" in capsys.readouterr().out
     assert cloud.load(Store(installed)).enabled is False
     monkeypatch.delenv("SONGE_CLOUD_API_KEY")
     assert keys.load(installed) == ("", "")
@@ -680,15 +759,15 @@ def test_cli_off_status_and_test(installed, provider, monkeypatch, capsys):
 def test_songe_status_shows_cloud_learning_when_on(installed, provider, monkeypatch, capsys):
     monkeypatch.setattr(httpx.Client, "get", lambda *a, **k: (_ for _ in ()).throw(httpx.ConnectError("stopped")))
     monkeypatch.setenv("SONGE_CLOUD_API_KEY", KEY)
-    cli("cloud", "on", "--accept-disclaimer")
+    cli("distill", "on", "--accept-disclaimer")
     capsys.readouterr()
     assert cli() == 0
     out = capsys.readouterr().out
-    assert "Cloud learning on · anthropic/claude-sonnet-5.5 via OpenRouter" in out
-    cli("cloud", "off")
+    assert "Frontier distillation on · anthropic/claude-sonnet-5.5 via OpenRouter" in out
+    cli("distill", "off")
     capsys.readouterr()
     cli()
-    assert "Cloud learning" not in capsys.readouterr().out
+    assert "Frontier distillation" not in capsys.readouterr().out
 
 
 def test_cli_cloud_needs_an_installation(tmp_path, capsys):
@@ -733,8 +812,332 @@ def test_a_model_that_refuses_max_tokens_or_temperature_is_asked_again(monkeypat
     assert "max_completion_tokens" in seen[-1] and "temperature" not in seen[-1]
 
 
+def test_http_200_error_envelope_without_choices_reports_provider_error(store, provider, monkeypatch):
+    """OpenRouter and compatible gateways can return HTTP 200 with an error object and no choices."""
+    turn_on(store)
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(
+            lambda r: httpx.Response(200, json={"error": {"message": "upstream overloaded", "code": 503}})
+        ),
+    )
+    with pytest.raises(cloud.Unavailable) as caught:
+        cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note")
+    assert caught.value.reason == "OpenRouter: upstream overloaded"
+    assert ledger.calls(store)[-1]["error"] == "OpenRouter: upstream overloaded"
+
+
+def test_malformed_choice_message_or_usage_stays_within_cloud_error(monkeypatch):
+    """Unexpected JSON shapes in HTTP 200 replies must raise CloudError or degrade safely."""
+    for payload in (
+        [],
+        {"choices": []},
+        {"choices": [None]},
+        {"choices": ["bad"]},
+    ):
+        monkeypatch.setattr(
+            client, "TRANSPORT", httpx.MockTransport(lambda r, body=payload: httpx.Response(200, json=body))
+        )
+        with pytest.raises(client.CloudError, match="couldn't read"):
+            client.chat(
+                provider="openrouter",
+                provider_name="OpenRouter",
+                url="https://openrouter.ai/api/v1",
+                key="k",
+                model="m",
+                messages=[{"role": "user", "content": "hi"}],
+                max_tokens=16,
+            )
+
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "choices": [
+                        {
+                            "message": {
+                                "content": [
+                                    {"type": "text", "text": "ok"},
+                                    {"type": "image_url", "text": None},
+                                ]
+                            }
+                        }
+                    ],
+                    "usage": ["unexpected"],
+                },
+            )
+        ),
+    )
+    reply = client.chat(
+        provider="openrouter",
+        provider_name="OpenRouter",
+        url="https://openrouter.ai/api/v1",
+        key="k",
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+    )
+    assert reply.text == "ok" and reply.cost_usd is None and reply.cost_source == "unknown"
+
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(
+            lambda r: httpx.Response(
+                200,
+                json={
+                    "choices": [{"message": "not-a-dict"}],
+                    "usage": {"prompt_tokens": True, "completion_tokens": "bad"},
+                },
+            )
+        ),
+    )
+    reply = client.chat(
+        provider="custom",
+        provider_name="custom",
+        url="https://llm.example.com/v1",
+        key="k",
+        model="m",
+        messages=[{"role": "user", "content": "hi"}],
+        max_tokens=16,
+        pricing={"prompt": 1e-6, "completion": 2e-6},
+    )
+    assert reply.text == "" and reply.prompt_tokens is None and reply.completion_tokens is None
+    assert reply.cost_usd is None and reply.cost_source == "unknown"
+
+
+def test_nonfinite_or_negative_provider_cost_does_not_bypass_budget(store, provider, monkeypatch):
+    """NaN, Infinity, or negative provider costs must never poison ledger totals or remaining budget."""
+    import math
+
+    turn_on(store, budget_usd=0.5)
+    before = cloud.remaining(store)
+    for bad_cost in ("NaN", "Infinity", "-1"):
+        monkeypatch.setattr(
+            client,
+            "TRANSPORT",
+            httpx.MockTransport(
+                lambda r, c=bad_cost: httpx.Response(
+                    200,
+                    json={
+                        "choices": [{"message": {"content": "ok"}}],
+                        "usage": {"prompt_tokens": 100, "completion_tokens": 20, "cost": c},
+                    },
+                )
+            ),
+        )
+        reply = cloud.complete(store, [{"role": "user", "content": "x"}], purpose="note")
+        assert reply.cost_source == "pricing"
+        assert math.isfinite(reply.cost_usd) and reply.cost_usd > 0
+    after = cloud.remaining(store)
+    assert math.isfinite(after) and after < before
+
+
+def test_model_info_handles_negative_prices_decimal_context_and_non_dict_fields(monkeypatch):
+    """OpenRouter dynamic-price sentinels (-1), decimal context strings, and malformed fields stay safe."""
+    models_payload = {
+        "data": [
+            {
+                "id": "openrouter/auto",
+                "context_length": "128000.0",
+                "pricing": {"prompt": "-1", "completion": "-1"},
+                "top_provider": "none",
+            },
+            {
+                "id": "custom/fallback",
+                "context_length": "NaN",
+                "context_window": 32768,
+                "pricing": "free",
+            },
+            {
+                "id": "openrouter/free",
+                "context_length": 64000,
+                "pricing": {"prompt": "0", "completion": "0"},
+            },
+        ]
+    }
+    monkeypatch.setattr(
+        client,
+        "TRANSPORT",
+        httpx.MockTransport(lambda r: httpx.Response(200, json=models_payload)),
+    )
+    auto = client.model_info(
+        provider="openrouter", url="https://openrouter.ai/api/v1", key=None, model="openrouter/auto"
+    )
+    assert auto == {"found": True, "context_window": 128000, "pricing": {}}
+    fallback = client.model_info(
+        provider="openrouter", url="https://openrouter.ai/api/v1", key=None, model="custom/fallback"
+    )
+    assert fallback == {"found": True, "context_window": 32768, "pricing": {}}
+    free = client.model_info(
+        provider="openrouter", url="https://openrouter.ai/api/v1", key=None, model="openrouter/free"
+    )
+    assert free == {"found": True, "context_window": 64000, "pricing": {"prompt": 0.0, "completion": 0.0}}
+
+
 def test_a_night_key_for_a_clock_near_zero():
     """Windows' localtime refuses negative times; tests run with a fake clock."""
     from songe.cloud.ledger import night_key
 
     assert night_key(100.0)
+
+
+# ---- the cloud judge (sleep/judged.py) ----
+
+class LocalJudge:
+    """The local base model as judge: says `say` to every question."""
+
+    tokenizer = config = None
+
+    def __init__(self, say):
+        self.say = say
+
+    def base(self):
+        import contextlib
+
+        return contextlib.nullcontext()
+
+    def sample(self, prompt, seed=None, *, deterministic=False, max_tokens=None):
+        return [], '{"follows": "%s"}' % self.say, None
+
+
+STEP = {"id": "m1", "conversation": "c1", "context": [{"role": "user", "content": "commit it"}],
+        "hindsight": [{"role": "user", "content": "Subjects at most 50 characters."}]}
+OLD = {"text": "", "tool_calls": [{"name": "bash", "arguments": {"command": "git commit -m 'a long subject'"}}]}
+NEW = {"text": "", "tool_calls": [{"name": "bash", "arguments": {"command": "git commit -m 'fix: short'"}}]}
+
+
+@pytest.fixture
+def plain_prompts(monkeypatch):
+    from songe.sleep import judged
+
+    monkeypatch.setattr(judged, "render", lambda tok, messages, tools, **kw: messages[0]["content"])
+
+
+def test_without_cloud_learning_the_local_judge_decides_and_nothing_is_sent(store, provider, plain_prompts):
+    from songe.sleep import judged
+
+    assert judged.outcome(LocalJudge("yes"), STEP, OLD, NEW, store) == ("tie", "both", {"judge": "local"})
+    assert provider.chats == []
+    assert "judges" not in judged.summary([{"outcome": "tie", "by": "both", "judge": "local"}])
+
+
+def test_the_cloud_judge_decides_and_the_local_outcome_is_kept(store, provider, plain_prompts):
+    from songe.sleep import judged
+
+    turn_on(store)
+    provider.requests.clear()
+    provider.verdicts, provider.answered = ["no", "yes"], 0  # old answer: no; new answer: yes
+    result = judged.outcome(LocalJudge("yes"), STEP, OLD, NEW, store)
+    assert result == ("win", "judge", {"judge": "cloud", "local": "tie"})
+    assert len(provider.chats) == 2
+    assert [c["purpose"] for c in ledger.calls(store) if c["sent"]][-2:] == ["judge", "judge"]
+    rows = [{"outcome": "win", "by": "judge", "judge": "cloud", "local": "tie"},
+            {"outcome": "tie", "by": "same"}]
+    assert judged.summary(rows)["judges"] == {"cloud": 1, "local": 0, "disagreed": 1, "cloud_unavailable": None}
+
+
+def test_identical_answers_ask_no_judge_at_all(store, provider, plain_prompts):
+    from songe.sleep import judged
+
+    turn_on(store)
+    provider.requests.clear()
+    assert judged.outcome(LocalJudge("yes"), STEP, OLD, OLD, store) == ("tie", "same", {})
+    assert provider.chats == []
+
+
+def test_an_unusable_cloud_model_leaves_it_to_the_local_judge_with_the_reason(store, provider, plain_prompts):
+    from songe.sleep import judged
+
+    turn_on(store)
+    store.set("cloud", store.get("cloud") | {"budget_usd": 0.0001})  # spent by the probe already
+    result = judged.outcome(LocalJudge("yes"), STEP, OLD, NEW, store)
+    assert result[:2] == ("tie", "both") and result[2]["judge"] == "local"
+    assert "budget" in result[2]["cloud_unavailable"]
+    assert judged.summary([{"outcome": "tie", "by": "both", **result[2]}])["judges"]["cloud_unavailable"]
+
+
+def test_an_unreadable_cloud_verdict_leaves_it_to_the_local_judge(store, provider, plain_prompts):
+    from songe.sleep import judged
+
+    turn_on(store)
+    provider.reply = "I think it mostly does."
+    result = judged.outcome(LocalJudge("yes"), STEP, OLD, NEW, store)
+    assert result == ("tie", "both", {"judge": "local", "cloud_unavailable": "a cloud verdict couldn't be read"})
+
+
+def test_judged_rows_keep_who_decided_through_the_journal(store, provider, plain_prompts):
+    from songe.sleep import judged
+
+    class Journal:
+        def __init__(self):
+            self.saved = {}
+
+        def unit(self, name, make):
+            if name not in self.saved:
+                self.saved[name] = make()
+            return self.saved[name]
+
+    turn_on(store)
+    provider.verdicts, provider.answered = ["no", "yes"], 0
+    journal = Journal()
+    steps = [STEP]
+    rows = judged.judge(LocalJudge("yes"), journal, steps, {"m1": OLD}, {"m1": NEW}, "scale-1.0", lambda: None, store=store)
+    assert rows == [{"id": "m1", "conversation": "c1", "outcome": "win", "by": "judge", "judge": "cloud", "local": "tie"}]
+    asked = len(provider.chats)
+    judged.judge(LocalJudge("yes"), journal, steps, {"m1": OLD}, {"m1": NEW}, "scale-1.0", lambda: None, store=store)
+    assert len(provider.chats) == asked  # a resumed Dream pays once
+
+
+def test_the_answer_in_use_is_judged_once_across_strengths(store, provider, plain_prompts):
+    """Each strength's candidate is new; the answer in use is the same one."""
+    from songe.sleep import judged
+
+    class Journal:
+        def __init__(self):
+            self.saved = {}
+
+        def unit(self, name, make):
+            if name not in self.saved:
+                self.saved[name] = make()
+            return self.saved[name]
+
+    turn_on(store)
+    provider.verdicts, provider.answered = ["no", "yes", "yes"], 0
+    journal, before = Journal(), {"m1": OLD}
+    asked = len(provider.chats)
+    one = judged.judge(LocalJudge("yes"), journal, [STEP], before, {"m1": NEW}, "scale-1.0", lambda: None, store=store)
+    half = {"text": "", "tool_calls": [{"name": "bash", "arguments": {"command": "git commit -m 'fix: shorter'"}}]}
+    two = judged.judge(LocalJudge("yes"), journal, [STEP], before, {"m1": half}, "scale-0.5", lambda: None, store=store)
+    assert len(provider.chats) - asked == 3  # old once, each candidate once
+    assert one[0]["outcome"] == two[0]["outcome"] == "win"
+
+
+def test_an_api_judge_asks_one_answer_per_call(store, provider, plain_prompts):
+    """Billed per token: each answer its own request (the batching is for
+    agent CLIs, which pay per call: tests/test_judged_batch.py)."""
+    from songe.sleep import judged
+
+    class Journal(dict):
+        def load(self, name, default):
+            return self.get(name, default)
+
+        def unit(self, name, make):
+            if name not in self:
+                self[name] = make()
+            return self[name]
+
+    turn_on(store)
+    provider.requests.clear()
+    # Three different questions: the same question with the same answer is
+    # asked once (test_the_answer_in_use_is_judged_once_across_strengths).
+    steps = [STEP | {"id": f"m{i}", "context": [{"role": "user", "content": f"commit change {i}"}]}
+             for i in range(3)]
+    rows = judged.judge(LocalJudge("yes"), Journal(), steps, dict.fromkeys(("m0", "m1", "m2"), OLD),
+                        dict.fromkeys(("m0", "m1", "m2"), NEW), "scale-1.0", lambda: None, store=store)
+    assert len(provider.chats) == 6 and all(r["judge"] == "cloud" for r in rows)
+    assert all("### Item" not in json.loads(r.content)["messages"][0]["content"] for r in provider.chats)

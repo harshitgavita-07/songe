@@ -12,6 +12,7 @@ import re
 
 SIGNAL_TYPES = ("correction", "retry", "approval", "tool_error", "failed_result", "outcome")
 STAGES = ("read", "practice", "train", "check", "result")
+READING_STEPS = {"prompt": "read"}
 # The checks that decide, in order: better on held-out moments; not broken
 # where it already did right (the drift set once it can decide, else the
 # general questions; only the one that gated is shown); answers healthy.
@@ -291,7 +292,9 @@ def dream_report(record, store, drift_limit):
     rows = scales[strength].get("judged") or []
     alone = bool(rows) and all("alone_by" in r for r in rows)
     outcome, by = ("alone", "alone_by") if alone else ("outcome", "by")
-    session = {s["id"]: s.get("session") for s in signals(store)}
+    found = signals(store)
+    session = {s["id"]: s.get("session") for s in found}
+    said = {s["id"]: " ".join(str(s.get("text") or "").split()) for s in found}
     lessons = record.get("learned") or quick.active(store)
     habits = []
     for lesson in lessons:
@@ -304,6 +307,8 @@ def dream_report(record, store, drift_limit):
             "before": sum(r[outcome] == "loss" or r[by] == "both" for r in read),
             "after": sum(r[outcome] == "win" or r[by] == "both" for r in read),
             "retired": adopted is not None and bool(lesson.get("learned")),
+            # The user's words that counted as the correction (first signal).
+            "said": next((said[s] for s in sigs if said.get(s)), None),
         })
     refused = []
     for scale, ev in sorted(scales.items(), key=lambda kv: -float(kv[0])):
@@ -318,8 +323,26 @@ def dream_report(record, store, drift_limit):
             "worse": int(found.group(2)) if found else None,
             "drift": ev.get("general_drift"), "limit": drift_limit,
         })
+    # The reported strength's drift from the original model on general
+    # prompts, for every Dream (adopted ones too): many Dreams add up, and
+    # this is what nears the limit. Over it, the refused line says so.
+    value = scales[strength].get("general_drift")
+    drift = (
+        {"strength": strength, "drift": value, "limit": drift_limit}
+        if isinstance(value, (int, float)) and isinstance(drift_limit, (int, float))
+        and value <= drift_limit
+        else None
+    )
+    # Training and check time, from what the record stores: the seconds spent
+    # training and checking, each summed over the slices they ran in.
+    times = {
+        k: v if isinstance(v, (int, float)) else None
+        for k, v in (("train", record.get("consolidate_seconds")),
+                     ("check", record.get("check_seconds")))
+    }
     return {"strength": strength, "basis": "alone" if alone else "served", "habits": habits,
-            "retired": sum(h["retired"] for h in habits), "refused": refused}
+            "retired": sum(h["retired"] for h in habits), "refused": refused, "drift": drift,
+            "times": times}
 
 
 def shown_examples(examples):
@@ -421,7 +444,9 @@ def stages(current, state, *, read=None, practice=None, train=None, check=None):
         },
         "check": check,
     }
-    at = STAGES.index(current)
+    # A stage this view does not know (a new step named by the scheduler)
+    # shows as the first one rather than failing the whole learning section.
+    at = STAGES.index(current) if current in STAGES else 0
     out = []
     for i, key in enumerate(STAGES):
         if state == "done" or i < at:
@@ -513,7 +538,13 @@ def upcoming(config, store, model, activity, *, every=False):
     """Reading or practice in progress before a night exists."""
     read = read_summary(store)
     practice = practice_summary(store, every)
+    # Reading's own steps, by the stage they belong to: "prompt" is writing
+    # what was read into the prompt (schedule.read_sessions), still Reading.
+    # Live (Qwen3-1.7B): a pressed Deep Dream's "prompt" step failed the
+    # dashboard's learning section with ValueError.
     stage = activity.get("stage", "read")
+    stage = READING_STEPS.get(stage, stage)
+    stage = stage if stage in STAGES else "read"
     with store.connect() as db:
         last = db.execute("SELECT MAX(id) FROM nights").fetchone()[0] or 0
     return {
@@ -650,6 +681,7 @@ def model_learning(config, store, model, activity=None):
         }
     from . import quick
 
+    deep = deep_lessons(store)
     return {
         "current": current,
         "last": last,
@@ -657,15 +689,20 @@ def model_learning(config, store, model, activity=None):
         "versions": versions(store),
         # Quick Dream: the lessons in the prompt now, and its last run.
         "lessons": [
-            {k: lesson[k] for k in ("id", "text", "count", "added_at")}
+            {k: lesson[k] for k in ("id", "text", "count", "added_at")} | {"edited": bool(lesson.get("edited"))}
             for lesson in quick.active(store)
         ],
+        # What a Deep Dream would train, for the Dream panel and the lesson
+        # list (lessons.deep_lessons): {"lessons", "on", "unread"}.
+        "deep_lessons": deep,
         "quick": store.get("quick_last"),
         # The last Quick Dream check, also one that found nothing: {at, nothing_new}.
         "quick_checked": store.get("quick_checked"),
         "quick_running": quick_view(quick_running) if quick_running else None,
-        # Lessons waiting for a Deep Dream (skills): {"total", "lessons"}.
-        "waiting": quick.waiting(store),
+        # Lessons waiting for a Deep Dream: {"total", "lessons"}, from the same
+        # list the Deep Dream panel shows (the lessons it would train, off
+        # ones left out), so the Now line and the panel always agree.
+        "waiting": waiting_of(deep),
         # The Dream row: finished Quick and Deep Dreams, newest first.
         "dreams": dreams(store),
         # The first measurement of this machine: under way {done, total}, and
@@ -682,7 +719,37 @@ def model_learning(config, store, model, activity=None):
         "collecting": collecting(config, store),
         # A pressed Deep Dream between its runs (measuring, then training): its step.
         "deep_waiting": deep_waiting(store, model, current),
+        # The Deep Dream panel's GPU chooser on a machine with several GPUs:
+        # {cards, chosen, uses} (capacity.gpu_choice), else None.
+        "gpus": gpu_choice(config),
     }
+
+
+def gpu_choice(config):
+    from .capacity import gpu_choice as choice
+
+    try:
+        return choice(config)
+    except Exception:  # noqa: BLE001 - the panel is optional; the page must render
+        return None
+
+
+def deep_lessons(store):
+    from . import lessons
+
+    try:
+        return lessons.deep_lessons(store)
+    except Exception:  # noqa: BLE001 - the panel is optional; the page must render
+        return {"lessons": [], "on": 0, "unread": 0}
+
+
+def waiting_of(deep):
+    """The Now line's "N waiting for a Deep Dream": the lessons the panel would
+    train (not off), labelled as there."""
+    on = [lesson for lesson in deep["lessons"]
+          if not lesson["off"] and not lesson.get("forgotten") and not lesson.get("already")]
+    return {"total": len(on), "lessons": [{"id": lesson["id"], "text": lesson["label"], "count": lesson["corrections"]}
+                                         for lesson in on]}
 
 
 def training_window(config, saved):
